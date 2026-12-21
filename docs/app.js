@@ -35,10 +35,41 @@
   ];
   const POINT_KINDS = { point: 'ポイント', mile: 'マイル' };
 
+  // 家計の収支の区分
+  const PL_SECTIONS = [
+    { id: 'income', label: '収入', icon: '💴' },
+    { id: 'fixed', label: '固定費', icon: '🏠' },
+    { id: 'variable', label: '変動費', icon: '🛒' },
+    { id: 'invest', label: '資産形成（投資・積立）', icon: '🌱' },
+  ];
+  const SECTION = Object.fromEntries(PL_SECTIONS.map((x) => [x.id, x]));
+
+  // 事業の勘定科目
+  const BIZ_ACCOUNTS = {
+    income: ['売上高', '雑収入'],
+    expense: ['支払手数料', '通信費', '消耗品費', '工具器具備品', '広告宣伝費', '旅費交通費', '地代家賃', '外注費', '会議費', '接待交際費', '水道光熱費', '利子割引料', '減価償却費', '新聞図書費', '研修費', '雑費'],
+  };
+  // 支払い方法（経費）と、帳簿での相手科目
+  const PAYMENTS = {
+    personal: { label: '個人のお金・個人のカード', contra: '事業主借' },
+    bizcash: { label: '事業用の現金', contra: '現金' },
+    bizbank: { label: '事業用の口座', contra: '普通預金' },
+    bizcard: { label: '事業用のカード', contra: '未払金' },
+    offset: { label: '本部の入金から差し引き', contra: '事業主借' },
+  };
+  const DEPOSITS = {
+    personal: { contra: '事業主貸' },
+    bizbank: { label: '事業用の口座', contra: '普通預金' },
+  };
+  const emptyData = () => ({ accounts: [], balances: [], points: [], pointBalances: [], categories: [], plEntries: [], plBudgets: [], recurring: [], bizEntries: [], bizPresets: [], settings: [] });
+
   // ===== 状態 =====
   const state = {
-    data: { accounts: [], balances: [], points: [], pointBalances: [] },
+    data: emptyData(),
     homeMonth: null,
+    plMonth: null,
+    bizYear: null,
+    bizMonth: 'all',
     trendRange: '12',
     view: localStorage.getItem('assetbook_view') === 'all' ? 'all' : 'fin', // fin=金融資産 / all=すべて
     inputMonth: null,
@@ -188,6 +219,13 @@
       balances: d.balances || [],
       points: (d.points || []).slice().sort(bySort),
       pointBalances: d.pointBalances || [],
+      categories: (d.categories || []).slice().sort(bySort),
+      plEntries: d.plEntries || [],
+      plBudgets: d.plBudgets || [],
+      recurring: (d.recurring || []).slice().sort(bySort),
+      bizEntries: (d.bizEntries || []).slice(),
+      bizPresets: (d.bizPresets || []).slice().sort(bySort),
+      settings: d.settings || [],
     };
   }
 
@@ -235,14 +273,75 @@
     return state.data.pointBalances.find((x) => x.month === month && x.pointId === pointId) || null;
   }
 
+  // ----- 家計の収支 -----
+  const addMonths = (m, k) => { const [y, mo] = m.split('-').map(Number); const d = new Date(y, mo - 1 + k, 1); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`; };
+  const monthDiff = (a, b) => { const [y1, m1] = a.split('-').map(Number); const [y2, m2] = b.split('-').map(Number); return (y2 - y1) * 12 + (m2 - m1); };
+  const setting = (key, def = '') => { const r = state.data.settings.find((x) => x.key === key); return r && r.value ? r.value : def; };
+  const catById = (id) => state.data.categories.find((c) => c.id === id);
+  function plManual(m, catId) {
+    const e = state.data.plEntries.find((x) => x.month === m && x.categoryId === catId);
+    return e ? e.amount : null;
+  }
+  // 実績（「事業所得」は手入力があればそれを、無ければ事業の帳簿の利益を使う）
+  function plActual(m, cat) {
+    const v = plManual(m, cat.id);
+    if (v != null || cat.link !== 'biz') return v;
+    return bizEntriesOf(m).length ? bizTotals(bizEntriesOf(m)).profit : null;
+  }
+  function budgetOf(m, cat) {
+    const o = state.data.plBudgets.find((x) => x.month === m && x.categoryId === cat.id);
+    return o ? o.amount : cat.budget;
+  }
+  function budgetOverridden(m, cat) { return state.data.plBudgets.some((x) => x.month === m && x.categoryId === cat.id); }
+  // 毎月決まって出ていくもの：その月にかかる分
+  function recurringApplies(r, m) {
+    if (!r.active) return false;
+    const cycle = Math.max(1, Number(r.cycle) || 1);
+    if (cycle === 1 || !r.startMonth) return true;
+    return ((monthDiff(r.startMonth, m) % cycle) + cycle) % cycle === 0;
+  }
+  function recurringFor(m, catId) { return state.data.recurring.filter((r) => r.categoryId === catId && recurringApplies(r, m)); }
+  function draftOf(m, catId) {
+    const list = recurringFor(m, catId);
+    return list.length ? list.reduce((s, r) => s + (r.amount || 0), 0) : null;
+  }
+  function plSummary(m) {
+    const sec = Object.fromEntries(PL_SECTIONS.map((x) => [x.id, { actual: 0, budget: 0, has: false }]));
+    state.data.categories.forEach((c) => {
+      const t = sec[c.section]; if (!t) return;
+      const a = plActual(m, c);
+      if (a != null) { t.actual += a; t.has = true; }
+      const b = budgetOf(m, c);
+      if (b != null && (c.active || a != null)) t.budget += b;
+    });
+    const A = sec.income, B = { actual: sec.fixed.actual + sec.variable.actual, budget: sec.fixed.budget + sec.variable.budget }, C = sec.invest;
+    return { sec, A, B, C, life: { actual: A.actual - B.actual, budget: A.budget - B.budget }, rest: { actual: A.actual - B.actual - C.actual, budget: A.budget - B.budget - C.budget } };
+  }
+  function plMonths() {
+    const set = new Set(state.data.plEntries.map((e) => e.month));
+    state.data.bizEntries.forEach((e) => { if (state.data.categories.some((c) => c.link === 'biz')) set.add(e.date.slice(0, 7)); });
+    return [...set].sort();
+  }
+
+  // ----- 事業 -----
+  const bizShare = (e) => (e.kind === 'income' ? e.amount : Math.round((e.amount * (e.ratio ?? 100)) / 100));
+  function bizEntriesOf(prefix) { return state.data.bizEntries.filter((e) => e.date.startsWith(prefix)); }
+  function bizTotals(list) {
+    let sales = 0, cost = 0;
+    list.forEach((e) => { if (e.kind === 'income') sales += e.amount; else cost += bizShare(e); });
+    return { sales, cost, profit: sales - cost };
+  }
+
   // ===== 画面切り替え =====
   function route() {
     const view = (location.hash || '#home').slice(1);
-    const valid = ['home', 'input', 'settings'].includes(view) ? view : 'home';
+    const valid = ['home', 'input', 'pl', 'biz', 'settings'].includes(view) ? view : 'home';
     document.querySelectorAll('.view').forEach((v) => { v.hidden = v.id !== 'view-' + valid; });
     document.querySelectorAll('#tabs a').forEach((a) => a.classList.toggle('active', a.dataset.view === valid));
     if (valid === 'home') renderHome();
     if (valid === 'input') { state.inputCat = null; renderInput(); }
+    if (valid === 'pl') renderPl();
+    if (valid === 'biz') renderBiz();
     if (valid === 'settings') renderSettings();
     window.scrollTo(0, 0);
   }
@@ -565,10 +664,21 @@
     { id: 'points', label: 'ポイント・マイル', icon: '🎁', points: true },
     { id: 'other', label: '保険・金・FXなど', icon: '📦', types: ['insurance', 'crypto', 'other'] },
     { id: 'estate', label: '不動産・ローン', icon: '🏠', types: ['realestate', 'mortgage', 'loan'] },
-  ];
+  ].concat(PL_SECTIONS.map((x) => ({ id: 'pl-' + x.id, label: x.label, icon: x.icon, pl: x.id })));
 
-  // 大項目に入る項目の一覧（口座またはポイント）
+  // 前月：資産は「データがある直前の月」、収支は「カレンダーの前の月」
+  const prevFor = (cat, m) => (cat.pl ? addMonths(m, -1) : prevMonthOf(m));
+
+  // 大項目に入る項目の一覧（口座・ポイント・収支の科目）
   function catItems(cat, m) {
+    if (cat.pl) {
+      return state.data.categories
+        .filter((c) => c.section === cat.pl && (c.active || plManual(m, c.id) != null))
+        .map((c) => {
+          const b = budgetOf(m, c);
+          return { kind: 'pl', id: c.id, name: c.name, sub: [b != null ? `予算 ${yen(b)}` : '', c.link === 'biz' ? '事業の利益から自動' : ''].filter(Boolean).join('・'), unit: '円', obj: c };
+        });
+    }
     if (cat.points) {
       return state.data.points
         .filter((p) => p.active || pointOf(m, p.id))
@@ -580,9 +690,11 @@
   }
   function itemValue(item, m) {
     if (!m) return null;
+    if (item.kind === 'pl') return plActual(m, item.obj);
     if (item.kind === 'point') { const r = pointOf(m, item.id); return r ? r.amount : null; }
     return balanceOf(m, item.id);
   }
+  const isAuto = (item, m) => item.kind === 'pl' && item.obj.link === 'biz' && plManual(m, item.id) == null && plActual(m, item.obj) != null;
   const fmtVal = (item, v) => (v == null ? '' : item.kind === 'point' ? `${num(v)} ${item.unit}` : yen(v));
 
   function renderInput() {
@@ -592,33 +704,36 @@
     if (cat) renderInputList(root, cat); else renderInputCats(root);
   }
 
+  function catTile(c, m) {
+    const items = catItems(c, m);
+    const done = items.filter((it) => itemValue(it, m) != null).length;
+    const complete = items.length && done === items.length;
+    return `<button type="button" class="cat-tile ${complete ? 'complete' : ''}" data-cat="${c.id}">
+      <span class="cat-icon" aria-hidden="true">${c.icon}</span>
+      <span class="cat-name">${c.label}</span>
+      <span class="cat-progress">${complete ? '✓ すべて入力済み' : `${done} / ${items.length} 件 入力済み`}</span>
+      <span class="cat-bar"><span style="width:${items.length ? (done / items.length) * 100 : 0}%"></span></span>
+    </button>`;
+  }
+
   // ステップ1：何月分か と 大項目を選ぶ
   function renderInputCats(root) {
     const m = state.inputMonth;
-    const prev = prevMonthOf(m);
     const hasData = months().includes(m);
+    const assetCats = INPUT_CATS.filter((c) => !c.pl && (c.id === 'deposit' || catItems(c, m).length));
+    const plCats = INPUT_CATS.filter((c) => c.pl && catItems(c, m).length);
     root.innerHTML = `
       <div class="toolbar">
-        <h1>${monthLabel(m)}末の入力</h1>
+        <h1>${monthLabel(m)}の入力</h1>
         <label class="muted">月を変更 <input type="month" id="input-month" value="${m}" style="width:auto;margin-left:6px"></label>
       </div>
-      <p class="muted" style="margin:0">入力する項目を選んでください。${prev ? `前月（${monthLabel(prev)}末）の値を見ながら入力できます。` : ''}</p>
-      <div class="cat-grid">
-        ${INPUT_CATS.map((c) => {
-          const items = catItems(c, m);
-          if (!items.length && c.id !== 'deposit') return '';
-          const done = items.filter((it) => itemValue(it, m) != null).length;
-          const complete = items.length && done === items.length;
-          return `<button type="button" class="cat-tile ${complete ? 'complete' : ''}" data-cat="${c.id}">
-            <span class="cat-icon" aria-hidden="true">${c.icon}</span>
-            <span class="cat-name">${c.label}</span>
-            <span class="cat-progress">${complete ? '✓ すべて入力済み' : `${done} / ${items.length} 件 入力済み`}</span>
-            <span class="cat-bar"><span style="width:${items.length ? (done / items.length) * 100 : 0}%"></span></span>
-          </button>`;
-        }).join('')}
-      </div>
+      <p class="muted" style="margin:0">入力する項目を選んでください。前月の値を見ながら入力できます。</p>
+      <h2 class="section-title">資産（${monthLabel(m)}末の残高）</h2>
+      <div class="cat-grid">${assetCats.map((c) => catTile(c, m)).join('')}</div>
+      ${plCats.length ? `<h2 class="section-title">家計の収支（${monthLabel(m)}の合計）</h2>
+      <div class="cat-grid">${plCats.map((c) => catTile(c, m)).join('')}</div>` : ''}
       ${saveStatusHtml()}
-      ${hasData ? `<div style="margin-top:8px"><button type="button" class="btn danger small" id="delete-month">${monthLabel(m)}末のデータをすべて削除</button></div>` : ''}
+      ${hasData ? `<div style="margin-top:8px"><button type="button" class="btn danger small" id="delete-month">${monthLabel(m)}末の資産データをすべて削除</button></div>` : ''}
     `;
     $('#input-month').addEventListener('change', (e) => {
       if (!/^\d{4}-\d{2}$/.test(e.target.value)) return;
@@ -628,7 +743,7 @@
     const del = $('#delete-month');
     if (del) del.addEventListener('click', async () => {
       if (SaveQueue.items.length) { toast('保存中です。少し待ってからもう一度押してください', true); return; }
-      if (!confirm(`${monthLabel(m)}末のデータを、すべての項目について削除します。\n元に戻せません。よろしいですか？`)) return;
+      if (!confirm(`${monthLabel(m)}末の資産（口座・ポイント）の残高を、すべて削除します。\n収支のデータは消えません。元に戻せません。よろしいですか？`)) return;
       await run('deleteMonth', { month: m }, '削除中…', '削除しました');
       renderInput();
     });
@@ -637,13 +752,15 @@
   // ステップ2：大項目の中の一覧（見るだけ。タップで1件ずつ入力）
   function renderInputList(root, cat) {
     const m = state.inputMonth;
-    const prev = prevMonthOf(m);
+    const prev = prevFor(cat, m);
     const items = catItems(cat, m);
-    const missing = items.filter((it) => itemValue(it, m) == null && itemValue(it, prev) != null);
+    const fillable = (it) => itemValue(it, m) == null && !(it.kind === 'pl' && it.obj.link === 'biz');
+    const missing = items.filter((it) => fillable(it) && itemValue(it, prev) != null);
+    const drafts = cat.pl ? items.filter((it) => fillable(it) && draftOf(m, it.id) != null) : [];
     root.innerHTML = `
       <div class="toolbar">
         <button type="button" class="btn small" id="back-cats">← 項目の選択に戻る</button>
-        <span class="muted">${monthLabel(m)}末</span>
+        <span class="muted">${cat.pl ? monthLabel(m) + 'の合計' : monthLabel(m) + '末'}</span>
       </div>
       <div class="card">
         <h2>${cat.icon} ${cat.label}</h2>
@@ -656,64 +773,87 @@
             diff = `<span class="delta ${d > 0 ? 'up' : 'down'}">${it.kind === 'point' ? (d > 0 ? '+' : '−') + num(Math.abs(d)) : signedYen(d)}</span>`;
           }
           const rec = it.kind === 'point' ? pointOf(m, it.id) : null;
+          const draft = it.kind === 'pl' && v == null ? draftOf(m, it.id) : null;
           return `<button type="button" class="item-row" data-idx="${i}">
             <span class="item-main"><span class="item-name">${esc(it.name)}</span><span class="muted item-sub">${esc(it.sub || '')}</span></span>
             <span class="item-val">
               ${v == null ? '<span class="badge neutral">未入力</span>' : `<strong>${fmtVal(it, v)}</strong>`}
+              ${isAuto(it, m) ? '<span class="muted item-prev">事業から自動</span>' : ''}
+              ${draft != null ? `<span class="muted item-prev">下書き ${yen(draft)}</span>` : ''}
               <span class="muted item-prev">${p != null ? `前月 ${fmtVal(it, p)}` : ''} ${diff}</span>
               ${rec && rec.expiry ? `<span class="muted item-prev">期限 ${rec.expiry.replace(/-/g, '/')}</span>` : ''}
             </span>
             <span class="item-chevron" aria-hidden="true">›</span>
           </button>`;
-        }).join('')}</div>` : '<p class="muted">この項目に登録された口座はありません。「設定」から追加できます。</p>'}
-        ${missing.length ? `<div style="margin-top:12px"><button type="button" class="btn" id="copy-prev">未入力の ${missing.length} 件を前月と同じにする</button></div>` : ''}
+        }).join('')}</div>` : '<p class="muted">この項目に登録されたものはありません。「設定」から追加できます。</p>'}
+        <div style="margin-top:12px;display:flex;gap:8px;flex-wrap:wrap">
+          ${drafts.length ? `<button type="button" class="btn" id="fill-draft">未入力の ${drafts.length} 件に下書き（決まった支出）を入れる</button>` : ''}
+          ${missing.length ? `<button type="button" class="btn" id="copy-prev">未入力の ${missing.length} 件を前月と同じにする</button>` : ''}
+        </div>
       </div>
       ${saveStatusHtml()}
     `;
     $('#back-cats').addEventListener('click', () => { state.inputCat = null; renderInput(); window.scrollTo(0, 0); });
     root.querySelectorAll('[data-idx]').forEach((b) => b.addEventListener('click', () => openItemEditor(cat, Number(b.dataset.idx))));
-    const cp = $('#copy-prev');
-    if (cp) cp.addEventListener('click', () => {
-      if (!confirm(`未入力の ${missing.length} 件に、前月（${monthLabel(prev)}末）と同じ値を入れて保存します。よろしいですか？`)) return;
-      const balances = [], pointBalances = [];
-      missing.forEach((it) => {
+    const bulk = (list, valueOf, label) => {
+      if (!confirm(label)) return;
+      const out = { balances: [], pointBalances: [], pl: [] };
+      list.forEach((it) => {
         if (it.kind === 'point') {
           const r = pointOf(prev, it.id);
-          pointBalances.push({ pointId: it.id, amount: r.amount, expiry: r.expiry || '', expiryAmount: r.expiryAmount });
-        } else balances.push({ accountId: it.id, amount: balanceOf(prev, it.id) });
+          out.pointBalances.push({ pointId: it.id, amount: r.amount, expiry: r.expiry || '', expiryAmount: r.expiryAmount });
+        } else if (it.kind === 'pl') out.pl.push({ categoryId: it.id, amount: valueOf(it) });
+        else out.balances.push({ accountId: it.id, amount: valueOf(it) });
       });
-      saveEntries(m, balances, pointBalances);
+      saveEntries(m, out);
       renderInput();
-      toast(`${missing.length} 件を前月と同じにしました`);
-    });
+      toast(`${list.length} 件を入力しました`);
+    };
+    const cp = $('#copy-prev');
+    if (cp) cp.addEventListener('click', () => bulk(missing, (it) => itemValue(it, prev), `未入力の ${missing.length} 件に、前月（${monthLabel(prev)}${cat.pl ? '' : '末'}）と同じ値を入れて保存します。よろしいですか？`));
+    const fd = $('#fill-draft');
+    if (fd) fd.addEventListener('click', () => bulk(drafts, (it) => draftOf(m, it.id), `未入力の ${drafts.length} 件に、「毎月決まって出ていくもの」の合計を入れて保存します。あとから1件ずつ直せます。よろしいですか？`));
   }
 
   // ステップ3：1件だけの入力画面
   function openItemEditor(cat, idx) {
     const m = state.inputMonth;
-    const prev = prevMonthOf(m);
+    const prev = prevFor(cat, m);
     const items = catItems(cat, m);
     const it = items[idx];
     if (!it) return;
-    const v = itemValue(it, m), p = itemValue(it, prev);
+    const isPl = it.kind === 'pl';
+    const linked = isPl && it.obj.link === 'biz';
+    const manual = isPl ? plManual(m, it.id) : null;
+    const v = isPl ? manual : itemValue(it, m);
+    const p = itemValue(it, prev);
+    const draft = isPl ? draftOf(m, it.id) : null;
     const rec = it.kind === 'point' ? pointOf(m, it.id) : null;
     const prevRec = it.kind === 'point' && prev ? pointOf(prev, it.id) : null;
     const hasNext = idx < items.length - 1;
+    const initial = v != null ? num(v) : draft != null ? num(draft) : '';
+    let label = '残高（円）';
+    if (it.kind === 'point') label = `残高（${it.unit}）`;
+    else if (isPl) label = `${monthLabel(m)}の合計（円）`;
+    else if (['loan', 'mortgage'].includes(it.obj.type)) label = '残高（円・借りている金額）';
     const dlg = $('#edit-dialog');
     const form = $('#edit-form');
     form.innerHTML = `
       <h2>${esc(it.name)}</h2>
-      <p class="muted" style="margin:-8px 0 12px">${monthLabel(m)}末 ・ ${idx + 1} / ${items.length} 件目</p>
+      <p class="muted" style="margin:-8px 0 12px">${isPl ? monthLabel(m) : monthLabel(m) + '末'} ・ ${idx + 1} / ${items.length} 件目</p>
       <div class="form-grid">
-        <div class="prev-box">前月（${prev ? monthLabel(prev) + '末' : 'なし'}）：<strong>${p != null ? fmtVal(it, p) : '—'}</strong></div>
-        <label>${it.kind === 'point' ? `残高（${it.unit}）` : it.obj.type === 'loan' || it.obj.type === 'mortgage' ? '残高（円・借りている金額）' : '残高（円）'}
-          <input type="text" inputmode="numeric" autocomplete="off" class="money big-input" name="amount" value="${v != null ? num(v) : ''}" placeholder="${p != null ? num(p) : '0'}">
+        <div class="prev-box">前月（${prev ? monthLabel(prev) + (isPl ? '' : '末') : 'なし'}）：<strong>${p != null ? fmtVal(it, p) : '—'}</strong>
+          ${isPl && budgetOf(m, it.obj) != null ? `<br>予算：<strong>${yen(budgetOf(m, it.obj))}</strong>` : ''}</div>
+        ${linked ? `<div class="notice">事業の帳簿から計算した利益：<strong>${bizEntriesOf(m).length ? yen(bizTotals(bizEntriesOf(m)).profit) : 'この月の記録なし'}</strong><br>空のまま保存すると、この自動の値を使います。手で入れた値があるときは、そちらが優先されます。</div>` : ''}
+        ${draft != null && v == null ? `<div class="notice">決まった支出の下書きを入れています：${recurringFor(m, it.id).map((r) => `${esc(r.name)} ${yen(r.amount)}`).join('、')}</div>` : ''}
+        <label>${label}
+          <input type="text" inputmode="numeric" autocomplete="off" class="money big-input" name="amount" value="${initial}" placeholder="${p != null ? num(p) : '0'}">
         </label>
         ${it.kind === 'point' ? `
           <label>直近の有効期限（任意）<input type="date" name="expiry" value="${rec && rec.expiry ? rec.expiry : prevRec && prevRec.expiry ? prevRec.expiry : ''}"></label>
           <label>その日に失効する数（任意）<input type="text" inputmode="numeric" autocomplete="off" class="money" name="expiryAmount" value="${rec && rec.expiryAmount != null ? num(rec.expiryAmount) : prevRec && prevRec.expiryAmount != null ? num(prevRec.expiryAmount) : ''}"></label>` : ''}
         <div style="display:flex;gap:8px;flex-wrap:wrap">
-          ${p != null ? '<button type="button" class="btn small" data-same>前月と同じ</button>' : ''}
+          ${p != null && !isAuto(it, prev) ? '<button type="button" class="btn small" data-same>前月と同じ</button>' : ''}
           ${v != null ? '<button type="button" class="btn small danger" data-clear>この月の値を消す</button>' : ''}
         </div>
       </div>
@@ -726,15 +866,16 @@
     const close = () => dlg.close();
     const commit = (goNext) => {
       const a = parseMoney(amountInput.value);
-      if (a == null) { toast('金額を入力してください（消す場合は「この月の値を消す」）', true); amountInput.focus(); return; }
-      if (Number.isNaN(a)) { toast('数字で入力してください', true); amountInput.focus(); return; }
-      if (it.kind === 'point') {
+      if (a == null && linked) {
+        if (manual != null) saveEntries(m, { pl: [{ categoryId: it.id, amount: null }] });
+      } else if (a == null) { toast('金額を入力してください（消す場合は「この月の値を消す」）', true); amountInput.focus(); return; }
+      else if (Number.isNaN(a)) { toast('数字で入力してください', true); amountInput.focus(); return; }
+      else if (it.kind === 'point') {
         const ea = parseMoney(form.querySelector('[name=expiryAmount]').value);
         if (Number.isNaN(ea)) { toast('失効する数は数字で入力してください', true); return; }
-        saveEntries(m, [], [{ pointId: it.id, amount: a, expiry: form.querySelector('[name=expiry]').value || '', expiryAmount: ea }]);
-      } else {
-        saveEntries(m, [{ accountId: it.id, amount: a }], []);
-      }
+        saveEntries(m, { pointBalances: [{ pointId: it.id, amount: a, expiry: form.querySelector('[name=expiry]').value || '', expiryAmount: ea }] });
+      } else if (isPl) saveEntries(m, { pl: [{ categoryId: it.id, amount: a }] });
+      else saveEntries(m, { balances: [{ accountId: it.id, amount: a }] });
       close();
       renderInput();
       if (goNext) openItemEditor(cat, idx + 1);
@@ -746,9 +887,10 @@
     if (same) same.addEventListener('click', () => { amountInput.value = num(p); amountInput.focus(); });
     const clr = form.querySelector('[data-clear]');
     if (clr) clr.addEventListener('click', () => {
-      if (!confirm(`「${it.name}」の${monthLabel(m)}末の値を消します。よろしいですか？`)) return;
-      if (it.kind === 'point') saveEntries(m, [], [{ pointId: it.id, amount: null }]);
-      else saveEntries(m, [{ accountId: it.id, amount: null }], []);
+      if (!confirm(`「${it.name}」の${monthLabel(m)}${isPl ? '' : '末'}の値を消します。よろしいですか？`)) return;
+      if (it.kind === 'point') saveEntries(m, { pointBalances: [{ pointId: it.id, amount: null }] });
+      else if (isPl) saveEntries(m, { pl: [{ categoryId: it.id, amount: null }] });
+      else saveEntries(m, { balances: [{ accountId: it.id, amount: null }] });
       close();
       renderInput();
     });
@@ -760,7 +902,7 @@
   }
 
   // 画面のデータをすぐ書き換え、サーバーへの保存は裏で順番に行う
-  function saveEntries(month, balances, pointBalances) {
+  function saveEntries(month, { balances = [], pointBalances = [], pl = [] }) {
     const now = new Date().toISOString();
     balances.forEach((b) => {
       state.data.balances = state.data.balances.filter((x) => !(x.month === month && x.accountId === b.accountId));
@@ -770,19 +912,30 @@
       state.data.pointBalances = state.data.pointBalances.filter((x) => !(x.month === month && x.pointId === pb.pointId));
       if (pb.amount != null) state.data.pointBalances.push({ month, pointId: pb.pointId, amount: pb.amount, expiry: pb.expiry || '', expiryAmount: pb.expiryAmount ?? null, updatedAt: now });
     });
-    SaveQueue.push({ month, balances, pointBalances });
+    if (balances.length || pointBalances.length) SaveQueue.push('upsertMonth', { month, balances, pointBalances });
+    if (pl.length) savePl(month, pl, []);
+  }
+  function savePl(month, entries, budgets) {
+    const now = new Date().toISOString();
+    [['plEntries', entries], ['plBudgets', budgets]].forEach(([key, list]) => {
+      list.forEach((x) => {
+        state.data[key] = state.data[key].filter((r) => !(r.month === month && r.categoryId === x.categoryId));
+        if (x.amount != null) state.data[key].push({ month, categoryId: x.categoryId, amount: x.amount, updatedAt: now });
+      });
+    });
+    SaveQueue.push('upsertPl', { month, entries, budgets });
   }
 
   const SaveQueue = {
     items: [],
     running: false,
-    push(payload) { this.items.push(payload); updateSaveStatus(); this.run(); },
+    push(action, payload) { this.items.push({ action, payload }); updateSaveStatus(); this.run(); },
     async run() {
       if (this.running) return;
       this.running = true;
       while (this.items.length) {
         try {
-          await Api.call('upsertMonth', this.items[0]);
+          await Api.call(this.items[0].action, this.items[0].payload);
           this.items.shift();
         } catch (e) {
           const lost = this.items.length;
@@ -797,7 +950,7 @@
           } else {
             alert(`保存に失敗しました：${e.message}\n最新のデータを読み込み直します。`);
             await run('getAll', {}, '読み込み中…');
-            if ((location.hash || '#home') === '#input') renderInput();
+            route();
           }
           return;
         }
@@ -814,10 +967,532 @@
     return SaveQueue.items.length ? `<span class="spinner small" aria-hidden="true"></span> 保存中…（残り ${SaveQueue.items.length} 件）` : '✓ 入力した内容はすべて保存されています';
   }
   function updateSaveStatus() {
-    const el = $('#save-status');
-    if (el) el.innerHTML = saveStatusText();
+    document.querySelectorAll('.save-status').forEach((el) => { el.innerHTML = saveStatusText(); });
   }
   window.addEventListener('beforeunload', (e) => { if (SaveQueue.items.length) { e.preventDefault(); e.returnValue = ''; } });
+
+  // ===== 収支（家計） =====
+  function renderPl() {
+    const root = $('#view-pl');
+    destroyCharts();
+    const ms = plMonths();
+    if (!ms.includes(thisMonth())) ms.push(thisMonth());
+    ms.sort();
+    const withData = plMonths();
+    if (!state.plMonth || !ms.includes(state.plMonth)) state.plMonth = withData.length ? withData[withData.length - 1] : thisMonth();
+    const m = state.plMonth;
+    const S = plSummary(m);
+    const good = (v) => `<span class="delta ${v > 0 ? 'up' : v < 0 ? 'down' : 'flat'}">${signedYen(v)}</span>`;
+    const diffOf = (sec, actual, budget) => {
+      if (actual == null || budget == null) return '<span class="muted">—</span>';
+      const d = sec === 'income' ? actual - budget : budget - actual;
+      return sec === 'invest' ? `<span class="delta flat">${signedYen(d)}</span>` : good(d);
+    };
+    const secRows = (sec) => state.data.categories
+      .filter((c) => c.section === sec && (c.active || plActual(m, c) != null))
+      .map((c) => {
+        const a = plActual(m, c), b = budgetOf(m, c);
+        return `<tr>
+          <td><button type="button" class="link-btn" data-budget="${c.id}">${esc(c.name)}</button>${c.link === 'biz' && plManual(m, c.id) == null && a != null ? ' <span class="badge neutral">事業から自動</span>' : ''}${budgetOverridden(m, c) ? ' <span class="badge neutral">この月だけの予算</span>' : ''}</td>
+          <td class="num">${b == null ? '<span class="muted">—</span>' : yen(b)}</td>
+          <td class="num">${a == null ? '<span class="badge neutral">未入力</span>' : yen(a)}</td>
+          <td class="num">${diffOf(sec, a, b)}</td>
+        </tr>`;
+      }).join('');
+    const totalRow = (label, t, sec, strong) => `<tr class="${strong ? 'total-row strong' : 'total-row'}"><td>${label}</td><td class="num">${yen(t.budget)}</td><td class="num">${yen(t.actual)}</td><td class="num">${diffOf(sec, t.actual, t.budget)}</td></tr>`;
+    const head = (label) => `<tr class="sec-row"><td colspan="4">${label}</td></tr>`;
+
+    root.innerHTML = `
+      <div class="toolbar">
+        <h1>${monthLabel(m)}の収支</h1>
+        <label class="muted">表示する月
+          <select id="pl-month" style="width:auto;margin-left:6px">
+            ${ms.slice().reverse().map((x) => `<option value="${x}" ${x === m ? 'selected' : ''}>${monthLabel(x)}${withData.includes(x) ? '' : '（未入力）'}</option>`).join('')}
+          </select>
+        </label>
+        <button type="button" class="btn small primary" id="pl-input">この月の収支を入力</button>
+      </div>
+
+      <div class="grid-2">
+        <div class="card hero">
+          <div class="label">今月の生活収支（収入 − 支出）</div>
+          <div class="hero-num ${S.life.actual < 0 ? 'neg' : ''}">${yen(S.life.actual)}</div>
+          <div class="muted">予算 ${yen(S.life.budget)} ／ 予算との差 ${good(S.life.actual - S.life.budget)}</div>
+        </div>
+        <div class="card hero">
+          <div class="label">最終手元残金（収入 − 支出 − 資産形成）</div>
+          <div class="hero-num ${S.rest.actual < 0 ? 'neg' : ''}">${yen(S.rest.actual)}</div>
+          <div class="muted">予算 ${yen(S.rest.budget)} ／ 予算との差 ${good(S.rest.actual - S.rest.budget)}</div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>予算と実績 <span class="muted" style="font-size:12px;font-weight:400">科目名をタップすると、この月の予算を変えられます</span></h2>
+        <div class="table-scroll"><table class="pl-table">
+          <thead><tr><th>科目</th><th class="num">予算</th><th class="num">実績</th><th class="num">差額</th></tr></thead>
+          <tbody>
+            ${head('収入')}${secRows('income')}${totalRow('収入合計（A）', S.A, 'income')}
+            ${head('固定費')}${secRows('fixed')}${totalRow('固定費 小計', S.sec.fixed, 'fixed')}
+            ${head('変動費')}${secRows('variable')}${totalRow('変動費 小計', S.sec.variable, 'variable')}
+            ${totalRow('支出合計（B）', S.B, 'fixed', true)}
+            ${totalRow('生活収支（A − B）', S.life, 'income', true)}
+            ${head('資産形成（投資・積立）')}${secRows('invest')}${totalRow('資産形成 合計（C）', S.C, 'invest')}
+            ${totalRow('最終手元残金（A − B − C）', S.rest, 'income', true)}
+          </tbody>
+        </table></div>
+        <p class="muted" style="margin:8px 0 0">差額は、収入は「実績 − 予算」、支出は「予算 − 実績」です（プラスが良い方向）。</p>
+      </div>
+
+      <div class="grid-2">
+        <div class="card">
+          <h2>月ごとの収入と支出</h2>
+          <div class="chart-box"><canvas id="chart-pl-trend" role="img" aria-label="月ごとの収入と支出のグラフ"></canvas></div>
+          <div class="legend"><span><span class="swatch" style="background:var(--s1)"></span>収入</span><span><span class="swatch" style="background:var(--s2)"></span>支出（固定費＋変動費）</span></div>
+        </div>
+        <div class="card">
+          <h2>支出の内訳 <span class="muted">${monthLabel(m)}</span></h2>
+          <div class="chart-box" id="pl-bars-box"><canvas id="chart-pl-bars" role="img" aria-label="支出の内訳のグラフ"></canvas></div>
+        </div>
+      </div>
+    `;
+    $('#pl-month').addEventListener('change', (e) => { state.plMonth = e.target.value; renderPl(); });
+    $('#pl-input').addEventListener('click', () => { state.inputMonth = m; location.hash = '#input'; });
+    root.querySelectorAll('[data-budget]').forEach((b) => b.addEventListener('click', () => editMonthBudget(m, catById(b.dataset.budget))));
+    drawPlTrend(withData.filter((x) => x <= m).slice(-12));
+    drawPlBars(m);
+  }
+
+  function editMonthBudget(m, cat) {
+    if (!cat) return;
+    const over = budgetOverridden(m, cat);
+    openDialog(`
+      <h2>${esc(cat.name)} の予算</h2>
+      <div class="form-grid">
+        <div class="prev-box">毎月の予算：<strong>${cat.budget == null ? '未設定' : yen(cat.budget)}</strong><br><span class="muted">毎月の予算は「設定 → 収支の科目」で変えられます。</span></div>
+        <label>${monthLabel(m)}だけの予算（円）
+          <input type="text" inputmode="numeric" class="money" name="budget" value="${over ? num(budgetOf(m, cat)) : ''}" placeholder="${cat.budget == null ? '' : num(cat.budget)}">
+        </label>
+        <p class="muted" style="margin:0">空にして保存すると、毎月の予算に戻ります。</p>
+      </div>
+      ${dialogActions(true)}
+    `, async (fd) => {
+      const v = parseMoney(fd.get('budget'));
+      if (Number.isNaN(v)) { toast('数字で入力してください', true); return false; }
+      savePl(m, [], [{ categoryId: cat.id, amount: v }]);
+      renderPl();
+      return true;
+    });
+  }
+
+  function barOptions(extra) {
+    return Object.assign({
+      responsive: true, maintainAspectRatio: false,
+      plugins: { legend: { display: false } },
+      scales: {
+        x: { grid: { display: false }, border: { color: cssVar('--axis') } },
+        y: { grid: { color: cssVar('--grid') }, border: { display: false }, ticks: { callback: (v) => manYen(v) } },
+      },
+    }, extra || {});
+  }
+  const shortMonth = (x) => { const [y, mo] = x.split('-'); return `${y.slice(2)}/${Number(mo)}`; };
+
+  function drawPlTrend(list) {
+    baseChartDefaults();
+    const sums = list.map((x) => plSummary(x));
+    state.charts.plTrend = new Chart($('#chart-pl-trend'), {
+      type: 'bar',
+      data: {
+        labels: list.map(shortMonth),
+        datasets: [
+          { label: '収入', data: sums.map((t) => t.A.actual), backgroundColor: cssVar('--s1'), borderRadius: 4, maxBarThickness: 28 },
+          { label: '支出', data: sums.map((t) => t.B.actual), backgroundColor: cssVar('--s2'), borderRadius: 4, maxBarThickness: 28 },
+        ],
+      },
+      options: barOptions({
+        interaction: { mode: 'index', intersect: false },
+        plugins: { legend: { display: false }, tooltip: { callbacks: { title: (i) => monthLabel(list[i[0].dataIndex]), label: (c) => ` ${c.dataset.label}: ${yen(c.parsed.y)}` } } },
+      }),
+    });
+  }
+
+  function drawPlBars(m) {
+    baseChartDefaults();
+    const rows = state.data.categories
+      .filter((c) => (c.section === 'fixed' || c.section === 'variable'))
+      .map((c) => ({ c, v: plActual(m, c) || 0 }))
+      .filter((x) => x.v > 0)
+      .sort((a, b) => b.v - a.v);
+    $('#pl-bars-box').style.height = Math.max(160, rows.length * 30 + 40) + 'px';
+    if (!rows.length) { $('#pl-bars-box').innerHTML = '<p class="muted">この月の支出はまだ入力されていません。</p>'; return; }
+    state.charts.plBars = new Chart($('#chart-pl-bars'), {
+      type: 'bar',
+      data: { labels: rows.map((x) => x.c.name), datasets: [{ label: '支出', data: rows.map((x) => x.v), backgroundColor: cssVar('--s2'), borderRadius: 4, maxBarThickness: 22 }] },
+      options: barOptions({
+        indexAxis: 'y',
+        plugins: { legend: { display: false }, tooltip: { callbacks: { label: (c) => ' ' + yen(c.parsed.x) } } },
+        scales: {
+          x: { grid: { color: cssVar('--grid') }, border: { display: false }, ticks: { callback: (v) => manYen(v) } },
+          y: { grid: { display: false }, border: { color: cssVar('--axis') } },
+        },
+      }),
+    });
+  }
+
+  // ===== 事業 =====
+  function bizYears() {
+    const set = new Set(state.data.bizEntries.map((e) => e.date.slice(0, 4)));
+    set.add(String(new Date().getFullYear()));
+    return [...set].sort();
+  }
+  const depositLabel = () => `${setting('incomeAccountName', '個人の口座')}（個人の口座）`;
+  const payLabel = (e) => (e.kind === 'income' ? (e.payment === 'bizbank' ? DEPOSITS.bizbank.label : depositLabel()) : (PAYMENTS[e.payment] || PAYMENTS.personal).label);
+  const contraOf = (e) => (e.kind === 'income' ? (DEPOSITS[e.payment] || DEPOSITS.personal).contra : (PAYMENTS[e.payment] || PAYMENTS.personal).contra);
+  const sortEntries = (list) => list.slice().sort((a, b) => b.date.localeCompare(a.date) || (a.kind === b.kind ? 0 : a.kind === 'income' ? -1 : 1));
+
+  function renderBiz() {
+    const root = $('#view-biz');
+    destroyCharts();
+    const years = bizYears();
+    if (!state.bizYear || !years.includes(state.bizYear)) state.bizYear = years[years.length - 1];
+    const y = state.bizYear;
+    const yearList = bizEntriesOf(y + '-');
+    const T = bizTotals(yearList);
+    const monthsOfYear = Array.from({ length: 12 }, (_, i) => `${y}-${String(i + 1).padStart(2, '0')}`);
+    const lastMonth = y === String(new Date().getFullYear()) ? thisMonth() : `${y}-12`;
+    const firstMonth = yearList.length ? yearList.map((e) => e.date.slice(0, 7)).sort()[0] : lastMonth;
+    const shownMonths = monthsOfYear.filter((x) => (x >= firstMonth && x <= lastMonth) || bizEntriesOf(x).length);
+    const filtered = state.bizMonth === 'all' ? yearList : bizEntriesOf(state.bizMonth);
+
+    // 科目別
+    const byAcc = {};
+    yearList.forEach((e) => {
+      const k = e.kind + ':' + e.account;
+      byAcc[k] = byAcc[k] || { kind: e.kind, account: e.account, total: 0, share: 0, n: 0 };
+      byAcc[k].total += e.amount; byAcc[k].share += bizShare(e); byAcc[k].n += 1;
+    });
+    const accRows = Object.values(byAcc).sort((a, b) => (a.kind === b.kind ? b.share - a.share : a.kind === 'income' ? -1 : 1));
+    // 保護者からの入金（生徒別）
+    const students = {};
+    yearList.filter((e) => e.kind === 'income' && e.source === 'parent').forEach((e) => {
+      const n = e.student || '（名前なし）';
+      students[n] = students[n] || { total: 0, months: new Set() };
+      students[n].total += e.amount; students[n].months.add(Number(e.date.slice(5, 7)));
+    });
+
+    root.innerHTML = `
+      <div class="toolbar">
+        <h1>事業の帳簿</h1>
+        <label class="muted">年
+          <select id="biz-year" style="width:auto;margin-left:6px">${years.slice().reverse().map((x) => `<option value="${x}" ${x === y ? 'selected' : ''}>${x}年</option>`).join('')}</select>
+        </label>
+      </div>
+      <div class="biz-actions">
+        <button type="button" class="btn primary" id="add-hq">＋ 売上（本部から一括）</button>
+        <button type="button" class="btn primary" id="add-parent">＋ 売上（保護者から個別）</button>
+        <button type="button" class="btn primary" id="add-expense">＋ 経費</button>
+      </div>
+
+      <div class="card">
+        <div class="stat-row">
+          <div class="stat"><div class="label">${y}年の売上</div><div class="stat-num">${yen(T.sales)}</div></div>
+          <div class="stat"><div class="label">経費（事業分）</div><div class="stat-num">${yen(T.cost)}</div></div>
+          <div class="stat"><div class="label">利益</div><div class="stat-num ${T.profit < 0 ? 'neg' : ''}">${yen(T.profit)}</div></div>
+        </div>
+        <p class="muted" style="margin:8px 0 0">利益＝売上 − 経費。青色申告特別控除（65万円）を引く前の金額です。</p>
+      </div>
+
+      <div class="grid-2">
+        <div class="card">
+          <h2>月ごとの売上と経費</h2>
+          <div class="chart-box"><canvas id="chart-biz" role="img" aria-label="月ごとの売上と経費のグラフ"></canvas></div>
+          <div class="legend"><span><span class="swatch" style="background:var(--s1)"></span>売上</span><span><span class="swatch" style="background:var(--s2)"></span>経費（事業分）</span></div>
+        </div>
+        <div class="card">
+          <h2>月ごとの集計</h2>
+          <table>
+            <thead><tr><th>月</th><th class="num">売上</th><th class="num">経費</th><th class="num">利益</th></tr></thead>
+            <tbody>${shownMonths.map((x) => { const t = bizTotals(bizEntriesOf(x)); return `<tr><td>${Number(x.slice(5))}月</td><td class="num">${yen(t.sales)}</td><td class="num">${yen(t.cost)}</td><td class="num">${yen(t.profit)}</td></tr>`; }).join('')}</tbody>
+            <tfoot><tr><td>合計</td><td class="num">${yen(T.sales)}</td><td class="num">${yen(T.cost)}</td><td class="num">${yen(T.profit)}</td></tr></tfoot>
+          </table>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>明細
+          <select id="biz-month" style="width:auto">
+            <option value="all">${y}年すべて</option>
+            ${monthsOfYear.map((x) => `<option value="${x}" ${x === state.bizMonth ? 'selected' : ''}>${Number(x.slice(5))}月</option>`).join('')}
+          </select>
+        </h2>
+        ${filtered.length ? `<div class="item-list">${sortEntries(filtered).map((e) => `
+          <button type="button" class="item-row" data-entry="${e.id}">
+            <span class="item-main">
+              <span class="item-name">${e.kind === 'income' ? '<span class="badge up-badge">売上</span> ' : ''}${esc(e.title || e.account)}${e.student ? `（${esc(e.student)}）` : ''}</span>
+              <span class="muted item-sub">${e.date.replace(/-/g, '/')}・${esc(e.account)}${e.memo ? '・' + esc(e.memo) : ''}</span>
+            </span>
+            <span class="item-val">
+              <strong>${e.kind === 'income' ? '' : '−'}${yen(bizShare(e))}</strong>
+              ${e.kind === 'expense' && (e.ratio ?? 100) !== 100 ? `<span class="muted item-prev">${yen(e.amount)} × ${e.ratio}%</span>` : ''}
+            </span>
+            <span class="item-chevron" aria-hidden="true">›</span>
+          </button>`).join('')}</div>` : '<p class="muted">この期間の記録はまだありません。上のボタンから入力してください。</p>'}
+        ${saveStatusHtml()}
+      </div>
+
+      <div class="grid-2">
+        <div class="card">
+          <h2>科目別の集計 <span class="muted">${y}年</span></h2>
+          ${accRows.length ? `<table>
+            <thead><tr><th>勘定科目</th><th class="num">支払総額</th><th class="num">事業分</th></tr></thead>
+            <tbody>${accRows.map((r) => `<tr><td>${r.kind === 'income' ? '（収入）' : ''}${esc(r.account)} <span class="muted">${r.n}件</span></td><td class="num">${yen(r.total)}</td><td class="num">${yen(r.share)}</td></tr>`).join('')}</tbody>
+          </table>` : '<p class="muted">まだ記録がありません。</p>'}
+        </div>
+        <div class="card">
+          <h2>保護者からの入金（生徒別） <span class="muted">${y}年</span></h2>
+          ${Object.keys(students).length ? `<table>
+            <thead><tr><th>生徒</th><th>入金があった月</th><th class="num">合計</th></tr></thead>
+            <tbody>${Object.entries(students).sort((a, b) => a[0].localeCompare(b[0], 'ja')).map(([n, v]) => `<tr><td>${esc(n)}</td><td>${[...v.months].sort((a, b) => a - b).map((x) => x + '月').join(' ')}</td><td class="num">${yen(v.total)}</td></tr>`).join('')}</tbody>
+          </table>` : '<p class="muted">まだ記録がありません。</p>'}
+        </div>
+      </div>
+
+      <div class="card">
+        <h2>書き出し</h2>
+        <p class="muted" style="margin-top:0">${y}年の明細を CSV（Excel・スプレッドシートで開けます）で保存します。会計ソフト用の形式は、ソフトが決まったら合わせます。</p>
+        <button type="button" class="btn" id="biz-csv" ${yearList.length ? '' : 'disabled'}>${y}年の明細を CSV で保存</button>
+      </div>
+    `;
+    $('#biz-year').addEventListener('change', (e) => { state.bizYear = e.target.value; state.bizMonth = 'all'; renderBiz(); });
+    $('#biz-month').addEventListener('change', (e) => { state.bizMonth = e.target.value; renderBiz(); });
+    $('#add-hq').addEventListener('click', () => editHq(null));
+    $('#add-parent').addEventListener('click', () => editIncome(null));
+    $('#add-expense').addEventListener('click', () => editExpense(null));
+    root.querySelectorAll('[data-entry]').forEach((b) => b.addEventListener('click', () => openEntry(state.data.bizEntries.find((e) => e.id === b.dataset.entry))));
+    $('#biz-csv').addEventListener('click', () => exportBizCsv(y, yearList));
+    drawBiz(shownMonths);
+  }
+
+  function drawBiz(list) {
+    baseChartDefaults();
+    const t = list.map((x) => bizTotals(bizEntriesOf(x)));
+    state.charts.biz = new Chart($('#chart-biz'), {
+      type: 'bar',
+      data: {
+        labels: list.map((x) => Number(x.slice(5)) + '月'),
+        datasets: [
+          { label: '売上', data: t.map((v) => v.sales), backgroundColor: cssVar('--s1'), borderRadius: 4, maxBarThickness: 24 },
+          { label: '経費', data: t.map((v) => v.cost), backgroundColor: cssVar('--s2'), borderRadius: 4, maxBarThickness: 24 },
+        ],
+      },
+      options: barOptions({
+        interaction: { mode: 'index', intersect: false },
+        plugins: { legend: { display: false }, tooltip: { callbacks: { label: (c) => ` ${c.dataset.label}: ${yen(c.parsed.y)}` } } },
+      }),
+    });
+  }
+
+  function openEntry(e) {
+    if (!e) return;
+    if (e.groupId && state.data.bizEntries.some((x) => x.groupId === e.groupId && x.source === 'hq')) editHq(e.groupId);
+    else if (e.kind === 'income') editIncome(e);
+    else editExpense(e);
+  }
+
+  // 帳簿の保存（画面はすぐ更新し、サーバーへは裏で保存）
+  function saveBiz(entries, deleteIds) {
+    const now = new Date().toISOString();
+    if (deleteIds && deleteIds.length) {
+      state.data.bizEntries = state.data.bizEntries.filter((x) => !deleteIds.includes(x.id));
+      SaveQueue.push('deleteBizEntries', { ids: deleteIds });
+    }
+    if (entries.length) {
+      entries.forEach((e) => {
+        const i = state.data.bizEntries.findIndex((x) => x.id === e.id);
+        const item = { ...e, updatedAt: now };
+        if (i >= 0) state.data.bizEntries[i] = item; else state.data.bizEntries.push(item);
+      });
+      SaveQueue.push('saveBizEntries', { entries });
+    }
+  }
+
+  // 事業の入力画面（「保存して続けて入力」つき）
+  function bizDialog(title, body, isNew, onSave, onDelete) {
+    const dlg = $('#edit-dialog');
+    const form = $('#edit-form');
+    form.innerHTML = `
+      <h2>${title}</h2>
+      <div class="form-grid">${body}</div>
+      <div class="form-actions">
+        ${isNew ? '' : '<button type="button" class="btn danger" data-delete style="margin-right:auto">削除</button>'}
+        <button type="button" class="btn" data-cancel>キャンセル</button>
+        ${isNew ? '<button type="button" class="btn" data-again>保存して続けて入力</button>' : ''}
+        <button type="submit" class="btn primary">保存</button>
+      </div>`;
+    const doSave = (again) => {
+      const ok = onSave(new FormData(form), again);
+      if (!ok) return;
+      dlg.close();
+      renderBiz();
+      toast('保存しました');
+    };
+    form.onsubmit = (e) => { e.preventDefault(); doSave(null); };
+    form.querySelector('[data-cancel]').addEventListener('click', () => dlg.close());
+    const ag = form.querySelector('[data-again]');
+    if (ag) ag.addEventListener('click', () => doSave(true));
+    const del = form.querySelector('[data-delete]');
+    if (del) del.addEventListener('click', () => { if (onDelete()) { dlg.close(); renderBiz(); toast('削除しました'); } });
+    form.querySelectorAll('input.money').forEach((i) => i.addEventListener('blur', () => { const x = parseMoney(i.value); if (x != null && !Number.isNaN(x)) i.value = num(x); }));
+    dlg.oncancel = null;
+    dlg.showModal();
+    return form;
+  }
+  const moneyField = (name, label, v) => `<label>${label}<input type="text" inputmode="numeric" autocomplete="off" class="money" name="${name}" value="${v != null && v !== '' ? num(v) : ''}"></label>`;
+  const needMoney = (fd, name, label) => {
+    const v = parseMoney(fd.get(name));
+    if (v == null || Number.isNaN(v)) { toast(`${label}を数字で入力してください`, true); return null; }
+    return v;
+  };
+  const validDate = (d) => /^\d{4}-\d{2}-\d{2}$/.test(d) ? d : (toast('日付を入力してください', true), null);
+
+  // 売上（本部から一括）：売上（差し引き前）とロイヤリティをまとめて入れる
+  function editHq(groupId, preset) {
+    const list = groupId ? state.data.bizEntries.filter((x) => x.groupId === groupId) : [];
+    const inc = list.find((x) => x.kind === 'income');
+    const roy = list.find((x) => x.kind === 'expense');
+    const d = (inc && inc.date) || (preset && preset.date) || todayStr();
+    const form = bizDialog('売上（本部から一括）', `
+      <label>入金日<input type="date" name="date" value="${d}" required></label>
+      <label>何月分か・メモ（任意）<input type="text" name="memo" value="${esc(inc ? inc.memo : '')}" placeholder="例：12月分"></label>
+      ${moneyField('gross', '売上（ロイヤリティを引く前の金額）', inc ? inc.amount : '')}
+      ${moneyField('royalty', '差し引かれたロイヤリティ', roy ? roy.amount : '')}
+      <div class="prev-box">実際の入金額（通帳と照らし合わせてください）：<strong id="hq-net">—</strong><br><span class="muted">入金先：${esc(depositLabel())}</span></div>
+    `, !groupId, (fd, again) => {
+      const date = validDate(fd.get('date')); if (!date) return false;
+      const gross = needMoney(fd, 'gross', '売上'); if (gross == null) return false;
+      const r = parseMoney(fd.get('royalty'));
+      if (Number.isNaN(r)) { toast('ロイヤリティは数字で入力してください', true); return false; }
+      const g = groupId || newId();
+      const memo = String(fd.get('memo') || '').trim();
+      const entries = [{ id: inc ? inc.id : newId(), date, kind: 'income', title: '月謝（本部から一括）', account: '売上高', amount: gross, ratio: 100, payment: 'personal', source: 'hq', student: '', memo, groupId: g }];
+      const del = [];
+      if (r) entries.push({ id: roy ? roy.id : newId(), date, kind: 'expense', title: 'ロイヤリティ（本部入金から差し引き）', account: '支払手数料', amount: r, ratio: 100, payment: 'offset', source: 'hq', student: '', memo, groupId: g });
+      else if (roy) del.push(roy.id);
+      saveBiz(entries, del);
+      return true;
+    }, () => {
+      if (!confirm('この本部からの入金（売上とロイヤリティ）を削除します。よろしいですか？')) return false;
+      saveBiz([], list.map((x) => x.id));
+      return true;
+    });
+    const upd = () => {
+      const g = parseMoney(form.querySelector('[name=gross]').value), r = parseMoney(form.querySelector('[name=royalty]').value) || 0;
+      form.querySelector('#hq-net').textContent = g != null && !Number.isNaN(g) && !Number.isNaN(r) ? yen(g - r) : '—';
+    };
+    form.querySelectorAll('input.money').forEach((i) => i.addEventListener('input', upd));
+    upd();
+    const ag = form.querySelector('[data-again]');
+    if (ag) ag.remove();
+  }
+
+  // 売上（保護者から個別）
+  function editIncome(e, keep) {
+    const isNew = !e;
+    e = e || { date: (keep && keep.date) || todayStr(), amount: '', student: '', memo: (keep && keep.memo) || '', payment: 'personal' };
+    const names = [...new Set(state.data.bizEntries.filter((x) => x.student).map((x) => x.student))].sort((a, b) => a.localeCompare(b, 'ja'));
+    bizDialog(isNew ? '売上（保護者から個別）' : '売上を編集', `
+      <label>入金日<input type="date" name="date" value="${e.date}" required></label>
+      <label>生徒の名前<input type="text" name="student" list="student-list" value="${esc(e.student)}" autocomplete="off"></label>
+      <datalist id="student-list">${names.map((n) => `<option value="${esc(n)}">`).join('')}</datalist>
+      ${moneyField('amount', '入金額（円）', e.amount)}
+      <label>何月分か・メモ（任意）<input type="text" name="memo" value="${esc(e.memo)}" placeholder="例：12月分"></label>
+      <label>入金先
+        <select name="payment"><option value="personal" ${e.payment !== 'bizbank' ? 'selected' : ''}>${esc(depositLabel())}</option><option value="bizbank" ${e.payment === 'bizbank' ? 'selected' : ''}>事業用の口座</option></select>
+      </label>
+    `, isNew, (fd, again) => {
+      const date = validDate(fd.get('date')); if (!date) return false;
+      const amount = needMoney(fd, 'amount', '入金額'); if (amount == null) return false;
+      const student = String(fd.get('student') || '').trim();
+      if (!student) { toast('生徒の名前を入力してください', true); return false; }
+      const memo = String(fd.get('memo') || '').trim();
+      saveBiz([{ id: e.id || newId(), date, kind: 'income', title: '月謝', account: e.account || '売上高', amount, ratio: 100, payment: fd.get('payment'), source: 'parent', student, memo, groupId: '' }]);
+      if (again) setTimeout(() => editIncome(null, { date, memo }), 0);
+      return true;
+    }, () => {
+      if (!confirm('この売上を削除します。よろしいですか？')) return false;
+      saveBiz([], [e.id]);
+      return true;
+    });
+  }
+
+  // 経費
+  function editExpense(e, keep) {
+    const isNew = !e;
+    const presets = state.data.bizPresets.filter((p) => p.active && p.kind === 'expense');
+    e = e || { date: (keep && keep.date) || todayStr(), title: '', account: '消耗品費', amount: '', ratio: 100, payment: 'personal', memo: '' };
+    const accounts = BIZ_ACCOUNTS.expense.includes(e.account) ? BIZ_ACCOUNTS.expense : BIZ_ACCOUNTS.expense.concat([e.account]);
+    const form = bizDialog(isNew ? '経費を入力' : '経費を編集', `
+      ${isNew ? `<label>よく使う内容から選ぶ
+        <select name="preset"><option value="">（選ばずに入力する）</option>${presets.map((p) => `<option value="${p.id}">${esc(p.name)}（${esc(p.account)}${p.ratio !== 100 ? `・${p.ratio}%` : ''}）</option>`).join('')}</select>
+      </label>` : ''}
+      <label>日付<input type="date" name="date" value="${e.date}" required></label>
+      <label>内容<input type="text" name="title" value="${esc(e.title)}" placeholder="例：プリンターのインク"></label>
+      <label>勘定科目<select name="account">${accounts.map((a) => `<option ${a === e.account ? 'selected' : ''}>${esc(a)}</option>`).join('')}</select></label>
+      ${moneyField('amount', '支払った金額（総額・円）', e.amount)}
+      <label>事業で使う割合（%）<input type="number" name="ratio" min="0" max="100" step="1" value="${e.ratio ?? 100}"></label>
+      <div class="prev-box">経費になる金額（事業分）：<strong id="exp-share">—</strong></div>
+      <label>支払い方法
+        <select name="payment">${Object.entries(PAYMENTS).filter(([k]) => k !== 'offset' || e.payment === 'offset').map(([k, v]) => `<option value="${k}" ${k === e.payment ? 'selected' : ''}>${v.label}</option>`).join('')}</select>
+      </label>
+      <label>メモ（任意）<input type="text" name="memo" value="${esc(e.memo)}"></label>
+      <p class="muted" style="margin:0">10万円以上のパソコンなどは「工具器具備品」を選んでください（会計ソフトで減価償却します）。</p>
+    `, isNew, (fd, again) => {
+      const date = validDate(fd.get('date')); if (!date) return false;
+      const amount = needMoney(fd, 'amount', '金額'); if (amount == null) return false;
+      const ratio = Number(fd.get('ratio'));
+      if (!(ratio >= 0 && ratio <= 100)) { toast('割合は 0〜100 で入力してください', true); return false; }
+      const title = String(fd.get('title') || '').trim();
+      saveBiz([{ id: e.id || newId(), date, kind: 'expense', title, account: fd.get('account'), amount, ratio, payment: fd.get('payment'), source: e.source || '', student: '', memo: String(fd.get('memo') || '').trim(), groupId: e.groupId || '' }]);
+      if (again) setTimeout(() => editExpense(null, { date }), 0);
+      return true;
+    }, () => {
+      if (!confirm('この経費を削除します。よろしいですか？')) return false;
+      saveBiz([], [e.id]);
+      return true;
+    });
+    const upd = () => {
+      const a = parseMoney(form.querySelector('[name=amount]').value), r = Number(form.querySelector('[name=ratio]').value);
+      form.querySelector('#exp-share').textContent = a != null && !Number.isNaN(a) && r >= 0 && r <= 100 ? yen(Math.round((a * r) / 100)) : '—';
+    };
+    form.querySelectorAll('[name=amount],[name=ratio]').forEach((i) => i.addEventListener('input', upd));
+    const ps = form.querySelector('[name=preset]');
+    if (ps) ps.addEventListener('change', () => {
+      const p = presets.find((x) => x.id === ps.value);
+      if (!p) return;
+      form.querySelector('[name=title]').value = p.name;
+      const acc = form.querySelector('[name=account]');
+      if (![...acc.options].some((o) => o.value === p.account)) acc.add(new Option(p.account, p.account));
+      acc.value = p.account;
+      form.querySelector('[name=ratio]').value = p.ratio;
+      form.querySelector('[name=payment]').value = PAYMENTS[p.payment] ? p.payment : 'personal';
+      upd();
+      form.querySelector('[name=amount]').focus();
+    });
+    upd();
+  }
+
+  function exportBizCsv(y, list) {
+    const head = ['日付', '区分', '内容', '勘定科目', '金額（総額）', '事業の割合（%）', '事業分の金額', '支払い・入金', '相手の科目', '生徒', 'メモ'];
+    const rows = list.slice().sort((a, b) => a.date.localeCompare(b.date)).map((e) => [
+      e.date, e.kind === 'income' ? '売上' : '経費', e.title || '', e.account, e.amount, e.kind === 'income' ? 100 : (e.ratio ?? 100), bizShare(e), payLabel(e), contraOf(e), e.student || '', e.memo || '',
+    ]);
+    const cell = (v) => { const t = String(v ?? ''); return /[",\n]/.test(t) ? `"${t.replace(/"/g, '""')}"` : t; };
+    const csv = '\ufeff' + [head].concat(rows).map((r) => r.map(cell).join(',')).join('\r\n');
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(new Blob([csv], { type: 'text/csv' }));
+    a.download = `business_${y}.csv`;
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+  }
 
   // ===== 設定 =====
   function renderSettings() {
@@ -851,6 +1526,29 @@
         ${ptRows || '<p class="muted">ポイントがまだありません。</p>'}
       </div>
       <div class="card">
+        <h2>収支の科目 <button class="btn small primary" id="add-category">＋ 科目を追加</button></h2>
+        ${PL_SECTIONS.map((sec) => {
+          const list = state.data.categories.filter((c) => c.section === sec.id);
+          return `<h3 class="sub-title">${sec.label}</h3>${list.map((c) => listRow('categories', c, `${c.budget != null ? '毎月の予算 ' + yen(c.budget) : '予算なし'}${c.link === 'biz' ? '・事業の利益を自動で入れる' : ''}`, 'data-edit-category')).join('') || '<p class="muted">なし</p>'}`;
+        }).join('')}
+      </div>
+      <div class="card">
+        <h2>毎月決まって出ていくもの <button class="btn small primary" id="add-recurring">＋ 追加</button></h2>
+        <p class="muted" style="margin-top:0">収支を入力するとき、ここの合計が科目ごとの「下書き」になります。</p>
+        ${state.data.recurring.map((r) => listRow('recurring', r, `${yen(r.amount)}・${Number(r.cycle) > 1 ? `${r.cycle}か月ごと` : '毎月'}・${esc(catById(r.categoryId) ? catById(r.categoryId).name : '科目なし')}`, 'data-edit-recurring')).join('') || '<p class="muted">まだありません。</p>'}
+      </div>
+      <div class="card">
+        <h2>事業：よく使う内容 <button class="btn small primary" id="add-preset">＋ 追加</button></h2>
+        <p class="muted" style="margin-top:0">経費を入力するとき、ここから選ぶと勘定科目と按分の割合が自動で入ります。</p>
+        ${state.data.bizPresets.map((p) => listRow('bizPresets', p, `${p.kind === 'income' ? '売上・' : ''}${esc(p.account)}・事業で使う割合 ${p.ratio}%`, 'data-edit-preset')).join('') || '<p class="muted">まだありません。</p>'}
+        <h3 class="sub-title">月謝の入金先</h3>
+        <form id="income-account-form" style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+          <input type="text" name="v" value="${esc(setting('incomeAccountName', ''))}" placeholder="例：SBI新生銀行" style="max-width:260px">
+          <span class="muted">（個人の口座）</span>
+          <button class="btn small">保存</button>
+        </form>
+      </div>
+      <div class="card">
         <h2>アカウント</h2>
         ${DEMO
           ? `<p class="muted">デモモードで動いています。本番の設定（config.js）をすると、Google ログインとスプレッドシート保存に切り替わります。</p>
@@ -869,6 +1567,17 @@
     root.querySelectorAll('[data-edit-account]').forEach((b) => b.addEventListener('click', () => editAccount(state.data.accounts.find((a) => a.id === b.dataset.editAccount))));
     root.querySelectorAll('[data-edit-point]').forEach((b) => b.addEventListener('click', () => editPoint(state.data.points.find((p) => p.id === b.dataset.editPoint))));
     root.querySelectorAll('[data-move]').forEach((b) => b.addEventListener('click', () => move(...b.dataset.move.split(':'))));
+    $('#add-category').addEventListener('click', () => editCategory(null));
+    $('#add-recurring').addEventListener('click', () => editRecurring(null));
+    $('#add-preset').addEventListener('click', () => editPreset(null));
+    root.querySelectorAll('[data-edit-category]').forEach((b) => b.addEventListener('click', () => editCategory(catById(b.dataset.editCategory))));
+    root.querySelectorAll('[data-edit-recurring]').forEach((b) => b.addEventListener('click', () => editRecurring(state.data.recurring.find((x) => x.id === b.dataset.editRecurring))));
+    root.querySelectorAll('[data-edit-preset]').forEach((b) => b.addEventListener('click', () => editPreset(state.data.bizPresets.find((x) => x.id === b.dataset.editPreset))));
+    $('#income-account-form').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const ok = await run('saveSettings', { settings: [{ key: 'incomeAccountName', value: e.target.v.value }] }, '保存中…', '保存しました');
+      if (ok) renderSettings();
+    });
     if (DEMO) {
       $('#reset-demo').addEventListener('click', async () => {
         if (!confirm('デモデータを最初の状態に戻します。よろしいですか？')) return;
@@ -882,14 +1591,140 @@
     }
   }
 
-  async function move(kind, idx, dir) {
-    const list = state.data[kind].slice();
-    const i = Number(idx), j = i + Number(dir);
+  const SAVE_ACTIONS = { accounts: 'saveAccounts', points: 'savePoints', categories: 'saveCategories', recurring: 'saveRecurring', bizPresets: 'saveBizPresets' };
+
+  // 設定の一覧の1行（並び替えボタンつき）。科目は同じ区分の中だけで並び替える
+  function listRow(kind, x, sub, editAttr) {
+    const peers = kind === 'categories' ? state.data.categories.filter((c) => c.section === x.section) : state.data[kind];
+    const i = peers.indexOf(x);
+    return `<div class="list-row ${x.active ? '' : 'inactive'}">
+      <div class="grow"><strong>${esc(x.name)}</strong> ${x.active ? '' : '<span class="badge neutral">非表示</span>'}<br><span class="muted">${sub}</span></div>
+      <button class="icon-btn" title="上へ" aria-label="${esc(x.name)}を上へ" data-move="${kind}:${x.id}:-1" ${i === 0 ? 'disabled' : ''}>↑</button>
+      <button class="icon-btn" title="下へ" aria-label="${esc(x.name)}を下へ" data-move="${kind}:${x.id}:1" ${i === peers.length - 1 ? 'disabled' : ''}>↓</button>
+      <button class="btn small" ${editAttr}="${x.id}">編集</button>
+    </div>`;
+  }
+
+  async function move(kind, key, dir) {
+    const all = state.data[kind];
+    const byId = all.find((x) => x.id === key);
+    const idx = byId ? null : Number(key);
+    const cur = byId || all[idx];
+    const list = kind === 'categories' ? all.filter((c) => c.section === cur.section) : all.slice();
+    const i = list.indexOf(cur), j = i + Number(dir);
     if (j < 0 || j >= list.length) return;
     [list[i], list[j]] = [list[j], list[i]];
-    const items = list.map((x, k) => ({ ...x, sortOrder: k + 1 }));
-    const ok = await run(kind === 'accounts' ? 'saveAccounts' : 'savePoints', { [kind]: items }, '保存中…');
+    const base = kind === 'categories' ? PL_SECTIONS.findIndex((x) => x.id === cur.section) * 100 : 0;
+    const items = list.map((x, k) => ({ ...x, sortOrder: base + k + 1 }));
+    const ok = await run(SAVE_ACTIONS[kind], { [kind]: items }, '保存中…');
     if (ok) renderSettings();
+  }
+
+  const nextSort = (list) => Math.max(0, ...list.map((x) => x.sortOrder || 0)) + 1;
+
+  function editCategory(c) {
+    const isNew = !c;
+    c = c || { name: '', section: 'variable', budget: null, active: true, link: '' };
+    openDialog(`
+      <h2>${isNew ? '収支の科目を追加' : '収支の科目を編集'}</h2>
+      <div class="form-grid">
+        <label>科目の名前<input type="text" name="name" required value="${esc(c.name)}"></label>
+        <label>区分<select name="section">${PL_SECTIONS.map((x) => `<option value="${x.id}" ${x.id === c.section ? 'selected' : ''}>${x.label}</option>`).join('')}</select></label>
+        <label>毎月の予算（円・空なら予算なし）<input type="text" inputmode="numeric" class="money" name="budget" value="${c.budget != null ? num(c.budget) : ''}"></label>
+        <label class="check"><input type="checkbox" name="link" ${c.link === 'biz' ? 'checked' : ''}> 事業の帳簿の利益を、この科目に自動で入れる</label>
+        <label class="check"><input type="checkbox" name="active" ${c.active ? 'checked' : ''}> 入力画面に表示する</label>
+      </div>
+      ${dialogActions(isNew)}
+    `, async (fd) => {
+      const budget = parseMoney(fd.get('budget'));
+      if (Number.isNaN(budget)) { toast('予算は数字で入力してください', true); return false; }
+      const section = fd.get('section');
+      const item = {
+        id: c.id || newId(), name: String(fd.get('name')).trim(), section, budget,
+        active: fd.get('active') === 'on', link: fd.get('link') === 'on' ? 'biz' : '', note: c.note || '',
+        sortOrder: c.section === section && c.sortOrder ? c.sortOrder : PL_SECTIONS.findIndex((x) => x.id === section) * 100 + nextSort(state.data.categories.filter((x) => x.section === section).map((x) => ({ sortOrder: (x.sortOrder || 0) % 100 }))),
+      };
+      if (!item.name) { toast('科目の名前を入力してください', true); return false; }
+      const ok = await run('saveCategories', { categories: [item] }, '保存中…', '保存しました');
+      if (ok) renderSettings();
+      return ok;
+    }, async () => {
+      const n = new Set(state.data.plEntries.filter((e) => e.categoryId === c.id).map((e) => e.month)).size;
+      if (!confirm(`「${c.name}」を削除します。` + (n ? `\n\nこの科目の ${n} か月分の実績も削除されます。残したい場合は「入力画面に表示する」のチェックを外してください。` : '') + '\n\n削除してよろしいですか？')) return false;
+      const ok = await run('deleteCategory', { id: c.id }, '削除中…', '削除しました');
+      if (ok) renderSettings();
+      return ok;
+    });
+  }
+
+  function editRecurring(r) {
+    const isNew = !r;
+    r = r || { name: '', amount: '', cycle: 1, startMonth: thisMonth(), categoryId: '', active: true, note: '' };
+    const cats = state.data.categories.filter((c) => c.section !== 'income');
+    openDialog(`
+      <h2>${isNew ? '毎月決まって出ていくものを追加' : '毎月決まって出ていくものを編集'}</h2>
+      <div class="form-grid">
+        <label>名前（例：Amazon Prime、習い事）<input type="text" name="name" required value="${esc(r.name)}"></label>
+        <label>1回の金額（円）<input type="text" inputmode="numeric" class="money" name="amount" value="${r.amount !== '' ? num(r.amount) : ''}"></label>
+        <label>支払いの間隔<select name="cycle">${[1, 2, 3, 6, 12].map((k) => `<option value="${k}" ${Number(r.cycle) === k ? 'selected' : ''}>${k === 1 ? '毎月' : k + 'か月ごと'}</option>`).join('')}</select></label>
+        <label>支払いがある月（2か月ごと などのとき、どれか1つの月）<input type="month" name="startMonth" value="${r.startMonth || thisMonth()}"></label>
+        <label>入れる科目<select name="categoryId">${cats.map((c) => `<option value="${c.id}" ${c.id === r.categoryId ? 'selected' : ''}>${SECTION[c.section].label}：${esc(c.name)}</option>`).join('')}</select></label>
+        <label>メモ（任意）<input type="text" name="note" value="${esc(r.note)}"></label>
+        <label class="check"><input type="checkbox" name="active" ${r.active ? 'checked' : ''}> 使う（チェックを外すと下書きに入りません）</label>
+      </div>
+      ${dialogActions(isNew)}
+    `, async (fd) => {
+      const amount = parseMoney(fd.get('amount'));
+      if (amount == null || Number.isNaN(amount)) { toast('金額を数字で入力してください', true); return false; }
+      const item = {
+        id: r.id || newId(), name: String(fd.get('name')).trim(), amount, cycle: Number(fd.get('cycle')),
+        startMonth: fd.get('startMonth') || '', categoryId: fd.get('categoryId'), note: String(fd.get('note') || ''),
+        active: fd.get('active') === 'on', sortOrder: r.sortOrder || nextSort(state.data.recurring),
+      };
+      if (!item.name) { toast('名前を入力してください', true); return false; }
+      const ok = await run('saveRecurring', { recurring: [item] }, '保存中…', '保存しました');
+      if (ok) renderSettings();
+      return ok;
+    }, async () => {
+      if (!confirm(`「${r.name}」を削除します。よろしいですか？（入力済みの収支は消えません）`)) return false;
+      const ok = await run('deleteRecurring', { id: r.id }, '削除中…', '削除しました');
+      if (ok) renderSettings();
+      return ok;
+    });
+  }
+
+  function editPreset(p) {
+    const isNew = !p;
+    p = p || { name: '', kind: 'expense', account: '消耗品費', ratio: 100, payment: 'personal', active: true };
+    const allAcc = BIZ_ACCOUNTS.expense.concat(BIZ_ACCOUNTS.income);
+    openDialog(`
+      <h2>${isNew ? 'よく使う内容を追加' : 'よく使う内容を編集'}</h2>
+      <div class="form-grid">
+        <label>名前（例：スマホ代）<input type="text" name="name" required value="${esc(p.name)}"></label>
+        <label>種類<select name="kind"><option value="expense" ${p.kind === 'expense' ? 'selected' : ''}>経費</option><option value="income" ${p.kind === 'income' ? 'selected' : ''}>売上</option></select></label>
+        <label>勘定科目<select name="account">${(allAcc.includes(p.account) ? allAcc : allAcc.concat([p.account])).map((a) => `<option ${a === p.account ? 'selected' : ''}>${esc(a)}</option>`).join('')}</select></label>
+        <label>事業で使う割合（%）<input type="number" name="ratio" min="0" max="100" step="1" value="${p.ratio}"></label>
+        <label>いつもの支払い方法<select name="payment">${Object.entries(PAYMENTS).filter(([k]) => k !== 'offset').map(([k, v]) => `<option value="${k}" ${k === p.payment ? 'selected' : ''}>${v.label}</option>`).join('')}</select></label>
+        <label class="check"><input type="checkbox" name="active" ${p.active ? 'checked' : ''}> 入力画面に表示する</label>
+      </div>
+      ${dialogActions(isNew)}
+    `, async (fd) => {
+      const ratio = Number(fd.get('ratio'));
+      if (!(ratio >= 0 && ratio <= 100)) { toast('割合は 0〜100 で入力してください', true); return false; }
+      const item = {
+        id: p.id || newId(), name: String(fd.get('name')).trim(), kind: fd.get('kind'), account: fd.get('account'),
+        ratio, payment: fd.get('payment'), active: fd.get('active') === 'on', sortOrder: p.sortOrder || nextSort(state.data.bizPresets),
+      };
+      if (!item.name) { toast('名前を入力してください', true); return false; }
+      const ok = await run('saveBizPresets', { bizPresets: [item] }, '保存中…', '保存しました');
+      if (ok) renderSettings();
+      return ok;
+    }, async () => {
+      if (!confirm(`「${p.name}」を削除します。よろしいですか？（入力済みの明細は消えません）`)) return false;
+      const ok = await run('deleteBizPreset', { id: p.id }, '削除中…', '削除しました');
+      if (ok) renderSettings();
+      return ok;
+    });
   }
 
   function openDialog(html, onSubmit, onDelete) {
@@ -1016,7 +1851,14 @@
     key: 'assetbook_demo_db',
     load() {
       const raw = localStorage.getItem(this.key);
-      if (raw) { try { return JSON.parse(raw); } catch (e) { /* 作り直す */ } }
+      if (raw) {
+        try {
+          const db = JSON.parse(raw);
+          // 以前のデモデータには収支・事業の表が無いので、足しておく
+          if (!db.categories) { const add = this.samplePl(); Object.assign(db, add); this.save(db); }
+          return db;
+        } catch (e) { /* 作り直す */ }
+      }
       const db = this.sample();
       this.save(db);
       return db;
@@ -1060,7 +1902,39 @@
       });
       accounts.forEach((a) => { delete a._base; delete a._step; });
       points.forEach((p) => { delete p._base; delete p._step; });
-      return { accounts, balances, points, pointBalances };
+      return { accounts, balances, points, pointBalances, ...this.samplePl() };
+    },
+    samplePl() {
+      const cats = [
+        ['給料', 'income', 320000, 320000], ['事業所得', 'income', null, null, 'biz'], ['児童手当', 'income', 20000, 20000],
+        ['住居費', 'fixed', 110000, 110000], ['水道光熱費', 'fixed', 15000, 16000], ['通信費', 'fixed', 12000, 11500], ['サブスク', 'fixed', 3000, 2400],
+        ['食費・日用品', 'variable', 60000, 64000], ['外食・レジャー', 'variable', 20000, 18000], ['教育費', 'variable', 30000, 31000], ['交通費', 'variable', 7000, 6500],
+        ['つみたてNISA', 'invest', 50000, 50000], ['iDeCo', 'invest', 23000, 23000],
+      ];
+      const categories = cats.map((c, i) => ({ id: 'dc' + i, name: c[0], section: c[1], budget: c[2], sortOrder: i + 1, active: true, link: c[4] || '', note: '' }));
+      const plEntries = [];
+      const ms = [];
+      const d = new Date(); d.setDate(1);
+      for (let k = 0; k < 6; k++) { d.setMonth(d.getMonth() - 1); ms.unshift(`${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`); }
+      ms.forEach((m, k) => cats.forEach((c, i) => {
+        if (c[3] == null) return;
+        plEntries.push({ month: m, categoryId: 'dc' + i, amount: Math.round(c[3] * (1 + Math.sin(k * 1.7 + i) * (c[1] === 'variable' ? 0.15 : 0.02))), updatedAt: '' });
+      }));
+      const recurring = [['動画配信', 1490, 6], ['クラウド保存', 250, 6], ['スイミング', 8000, 9], ['化粧品の定期便', 3300, 7, 2]]
+        .map((r, i) => ({ id: 'dr' + i, name: r[0], amount: r[1], cycle: r[3] || 1, startMonth: ms[0], categoryId: 'dc' + r[2], sortOrder: i + 1, active: true, note: '' }));
+      const presets = [['売上（保護者から個別）', 'income', '売上高', 100], ['ロイヤリティ', 'expense', '支払手数料', 100], ['スマホ代', 'expense', '通信費', 50], ['インターネット代', 'expense', '通信費', 50], ['事業所の家賃', 'expense', '地代家賃', 100], ['自宅の電気代', 'expense', '水道光熱費', 10], ['備品', 'expense', '消耗品費', 100], ['交通費', 'expense', '旅費交通費', 100], ['講師への業務委託', 'expense', '外注費', 100]]
+        .map((b, i) => ({ id: 'dp' + i, name: b[0], kind: b[1], account: b[2], ratio: b[3], payment: 'personal', sortOrder: i + 1, active: true }));
+      const bizEntries = [];
+      ms.forEach((m, k) => {
+        const g = 'dg' + k;
+        bizEntries.push({ id: 'dbh' + k, date: m + '-25', kind: 'income', title: '月謝（本部から一括）', account: '売上高', amount: 240000 + k * 8000, ratio: 100, payment: 'personal', source: 'hq', student: '', memo: '', groupId: g });
+        bizEntries.push({ id: 'dbr' + k, date: m + '-25', kind: 'expense', title: 'ロイヤリティ（本部入金から差し引き）', account: '支払手数料', amount: 36000 + k * 1200, ratio: 100, payment: 'offset', source: 'hq', student: '', memo: '', groupId: g });
+        ['山田さん', '佐藤さん'].forEach((n, j) => bizEntries.push({ id: `dbp${k}${j}`, date: m + '-0' + (5 + j), kind: 'income', title: '月謝', account: '売上高', amount: 12000, ratio: 100, payment: 'personal', source: 'parent', student: n, memo: '', groupId: '' }));
+        bizEntries.push({ id: 'dbx' + k, date: m + '-27', kind: 'expense', title: '事業所の家賃', account: '地代家賃', amount: 80000, ratio: 100, payment: 'personal', source: '', student: '', memo: '', groupId: '' });
+        bizEntries.push({ id: 'dbs' + k, date: m + '-15', kind: 'expense', title: 'スマホ代', account: '通信費', amount: 6000, ratio: 50, payment: 'personal', source: '', student: '', memo: '', groupId: '' });
+        bizEntries.push({ id: 'dbo' + k, date: m + '-28', kind: 'expense', title: '講師への業務委託', account: '外注費', amount: 60000, ratio: 100, payment: 'personal', source: '', student: '', memo: '', groupId: '' });
+      });
+      return { categories, plEntries, plBudgets: [], recurring, bizEntries, bizPresets: presets, settings: [{ key: 'incomeAccountName', value: 'デモ銀行' }] };
     },
     upsert(list, items) {
       items.forEach((it) => {
@@ -1098,6 +1972,34 @@
           });
           this.save(db);
           return new Promise((r) => setTimeout(() => r({ saved: true }), 400));
+        case 'saveCategories': this.upsert(db.categories, p.categories); break;
+        case 'deleteCategory':
+          db.categories = db.categories.filter((x) => x.id !== p.id);
+          db.plEntries = db.plEntries.filter((x) => x.categoryId !== p.id);
+          db.plBudgets = db.plBudgets.filter((x) => x.categoryId !== p.id);
+          break;
+        case 'saveRecurring': this.upsert(db.recurring, p.recurring); break;
+        case 'deleteRecurring': db.recurring = db.recurring.filter((x) => x.id !== p.id); break;
+        case 'saveBizPresets': this.upsert(db.bizPresets, p.bizPresets); break;
+        case 'deleteBizPreset': db.bizPresets = db.bizPresets.filter((x) => x.id !== p.id); break;
+        case 'saveSettings':
+          p.settings.forEach((x) => { const r = db.settings.find((y) => y.key === x.key); if (r) r.value = x.value; else db.settings.push({ ...x }); });
+          break;
+        case 'upsertPl':
+          [['plEntries', p.entries || []], ['plBudgets', p.budgets || []]].forEach(([k, list]) => list.forEach((x) => {
+            db[k] = db[k].filter((r) => !(r.month === p.month && r.categoryId === x.categoryId));
+            if (x.amount != null) db[k].push({ month: p.month, categoryId: x.categoryId, amount: x.amount });
+          }));
+          this.save(db);
+          return new Promise((r) => setTimeout(() => r({ saved: true }), 300));
+        case 'saveBizEntries':
+          this.upsert(db.bizEntries, p.entries);
+          this.save(db);
+          return new Promise((r) => setTimeout(() => r({ saved: true }), 300));
+        case 'deleteBizEntries':
+          db.bizEntries = db.bizEntries.filter((x) => !p.ids.includes(x.id));
+          this.save(db);
+          return new Promise((r) => setTimeout(() => r({ saved: true }), 300));
         case 'deleteMonth':
           db.balances = db.balances.filter((b) => b.month !== p.month);
           db.pointBalances = db.pointBalances.filter((b) => b.month !== p.month);
@@ -1116,9 +2018,9 @@
   // 画面とメモリから資産データを消す
   function lockData() {
     state.pinSession = null;
-    state.data = { accounts: [], balances: [], points: [], pointBalances: [] };
+    state.data = emptyData();
     destroyCharts();
-    ['#view-home', '#view-input', '#view-settings'].forEach((id) => { $(id).innerHTML = ''; });
+    ['#view-home', '#view-input', '#view-pl', '#view-biz', '#view-settings'].forEach((id) => { $(id).innerHTML = ''; });
     const dlg = $('#edit-dialog');
     if (dlg.open) dlg.close();
   }

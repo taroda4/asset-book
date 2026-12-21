@@ -15,9 +15,42 @@ const SHEETS = {
   balances: ['month', 'accountId', 'amount', 'updatedAt'],
   points: ['id', 'name', 'kind', 'rate', 'includeInTotal', 'sortOrder', 'active'],
   pointBalances: ['month', 'pointId', 'amount', 'expiry', 'expiryAmount', 'updatedAt'],
+  // 家計の収支
+  categories: ['id', 'name', 'section', 'budget', 'sortOrder', 'active', 'link', 'note'],
+  plEntries: ['month', 'categoryId', 'amount', 'updatedAt'],
+  plBudgets: ['month', 'categoryId', 'amount', 'updatedAt'],
+  recurring: ['id', 'name', 'amount', 'cycle', 'startMonth', 'categoryId', 'sortOrder', 'active', 'note'],
+  // 事業の帳簿
+  bizEntries: ['id', 'date', 'kind', 'title', 'account', 'amount', 'ratio', 'payment', 'source', 'student', 'memo', 'groupId', 'updatedAt'],
+  bizPresets: ['id', 'name', 'kind', 'account', 'ratio', 'payment', 'sortOrder', 'active'],
+  settings: ['key', 'value'],
 };
 
-const NUMBER_FIELDS = ['amount', 'sortOrder', 'rate', 'expiryAmount'];
+const NUMBER_FIELDS = ['amount', 'sortOrder', 'rate', 'expiryAmount', 'budget', 'ratio', 'cycle'];
+const MONTH_FIELDS = ['month', 'startMonth'];
+const PL_SECTIONS = ['income', 'fixed', 'variable', 'invest'];
+const BIZ_KINDS = ['income', 'expense'];
+const SETTING_KEYS = ['incomeAccountName'];
+
+// シートが無いときに最初に入れておく内容
+const DEFAULT_ROWS = {
+  categories: [
+    ['給料', 'income', 345000], ['事業所得', 'income', null, 'biz'], ['児童手当・その他', 'income', 0],
+    ['住居費', 'fixed', 0], ['水道光熱費', 'fixed', 0], ['通信費', 'fixed', 0], ['保険料', 'fixed', 0], ['サブスク・定額サービス', 'fixed', 0],
+    ['食費・日用品', 'variable', 0], ['外食・レジャー', 'variable', 0], ['教育費・子供関連', 'variable', 0], ['交通費', 'variable', 0], ['医療費・美容', 'variable', 0], ['雑費・特別費', 'variable', 0],
+    ['つみたてNISA', 'invest', 0], ['iDeCo', 'invest', 0],
+  ].map(function (c, i) { return { id: 'c' + (i + 1), name: c[0], section: c[1], budget: c[2], sortOrder: i + 1, active: true, link: c[3] || '', note: '' }; }),
+  bizPresets: [
+    ['売上（保護者から個別）', 'income', '売上高', 100], ['ロイヤリティ', 'expense', '支払手数料', 100],
+    ['スマホ代', 'expense', '通信費', 50], ['インターネット代', 'expense', '通信費', 50],
+    ['事業所の家賃（電気代込み）', 'expense', '地代家賃', 100], ['自宅の電気代', 'expense', '水道光熱費', 10],
+    ['パソコン関連', 'expense', '消耗品費', 100], ['備品', 'expense', '消耗品費', 100], ['広告費', 'expense', '広告宣伝費', 100],
+    ['交通費', 'expense', '旅費交通費', 100], ['講師への業務委託', 'expense', '外注費', 100],
+    ['保護者面談のカフェ', 'expense', '会議費', 100], ['飲食代', 'expense', '接待交際費', 100],
+    ['住宅ローン利息（自宅分・年1回）', 'expense', '利子割引料', 10], ['建物の減価償却費（自宅分・年1回）', 'expense', '減価償却費', 10],
+  ].map(function (b, i) { return { id: 'p' + (i + 1), name: b[0], kind: b[1], account: b[2], ratio: b[3], payment: 'personal', sortOrder: i + 1, active: true }; }),
+  settings: [{ key: 'incomeAccountName', value: '個人の口座' }],
+};
 const BOOLEAN_FIELDS = ['active', 'includeInTotal'];
 
 const ACCOUNT_TYPES = ['bank', 'securities', 'nisa', 'ideco', 'cash', 'emoney', 'crypto', 'insurance', 'realestate', 'other', 'mortgage', 'loan'];
@@ -47,7 +80,7 @@ const DEFAULT_ACCOUNTS = [
 function setup() {
   const ss = SpreadsheetApp.getActiveSpreadsheet();
   Object.keys(SHEETS).forEach(function (name) {
-    const sh = ss.getSheetByName(name) || ss.insertSheet(name);
+    const sh = sheet_(name);
     const headers = SHEETS[name];
     sh.getRange(1, 1, 1, headers.length).setValues([headers]).setFontWeight('bold');
     sh.setFrozenRows(1);
@@ -221,6 +254,37 @@ function handle_(action, payload) {
       return { saved: true };
     case 'deleteMonth':
       return withLock_(function () { deleteMonth_(payload.month); });
+    // ----- 家計の収支 -----
+    case 'saveCategories':
+      return withLock_(function () { upsert_('categories', payload.categories, sanitizeCategory_); });
+    case 'deleteCategory':
+      return withLock_(function () {
+        deleteItem_('categories', 'plEntries', 'categoryId', payload.id);
+        writeTable_('plBudgets', readTable_('plBudgets').filter(function (r) { return r.categoryId !== String(payload.id); }));
+      });
+    case 'saveRecurring':
+      return withLock_(function () { upsert_('recurring', payload.recurring, sanitizeRecurring_); });
+    case 'deleteRecurring':
+      return withLock_(function () { writeTable_('recurring', readTable_('recurring').filter(function (r) { return r.id !== String(payload.id); })); });
+    case 'upsertPl':
+      withLock_(function () { upsertPl_(payload); }, true);
+      return { saved: true };
+    // ----- 事業の帳簿 -----
+    case 'saveBizEntries':
+      withLock_(function () { upsert_('bizEntries', payload.entries, sanitizeBizEntry_); }, true);
+      return { saved: true };
+    case 'deleteBizEntries':
+      withLock_(function () {
+        const ids = (payload.ids || []).map(String);
+        writeTable_('bizEntries', readTable_('bizEntries').filter(function (r) { return ids.indexOf(r.id) < 0; }));
+      }, true);
+      return { saved: true };
+    case 'saveBizPresets':
+      return withLock_(function () { upsert_('bizPresets', payload.bizPresets, sanitizePreset_); });
+    case 'deleteBizPreset':
+      return withLock_(function () { writeTable_('bizPresets', readTable_('bizPresets').filter(function (r) { return r.id !== String(payload.id); })); });
+    case 'saveSettings':
+      return withLock_(function () { saveSettings_(payload.settings); });
     case 'deleteAccount':
       return withLock_(function () { deleteItem_('accounts', 'balances', 'accountId', payload.id); });
     case 'deletePoint':
@@ -268,7 +332,105 @@ function getAll_() {
     balances: readTable_('balances'),
     points: readTable_('points'),
     pointBalances: readTable_('pointBalances'),
+    categories: readTable_('categories'),
+    plEntries: readTable_('plEntries'),
+    plBudgets: readTable_('plBudgets'),
+    recurring: readTable_('recurring'),
+    bizEntries: readTable_('bizEntries'),
+    bizPresets: readTable_('bizPresets'),
+    settings: readTable_('settings'),
   };
+}
+
+function sanitizeCategory_(c) {
+  const name = String(c.name || '').trim();
+  if (!name) throw new Error('科目の名前を入力してください。');
+  if (PL_SECTIONS.indexOf(c.section) < 0) throw new Error('科目の区分が正しくありません。');
+  return {
+    id: c.id ? String(c.id) : newId_(), name: name, section: c.section,
+    budget: toNumber_(c.budget), sortOrder: Number(c.sortOrder) || 0, active: c.active !== false,
+    link: c.link === 'biz' ? 'biz' : '', note: String(c.note || ''),
+  };
+}
+
+function sanitizeRecurring_(r) {
+  const name = String(r.name || '').trim();
+  if (!name) throw new Error('名前を入力してください。');
+  const amount = toNumber_(r.amount);
+  if (amount === null) throw new Error('金額を入力してください。');
+  const cycle = Math.round(Number(r.cycle));
+  return {
+    id: r.id ? String(r.id) : newId_(), name: name, amount: amount,
+    cycle: cycle >= 1 && cycle <= 12 ? cycle : 1,
+    startMonth: r.startMonth ? checkMonth_(r.startMonth) : '',
+    categoryId: String(r.categoryId || ''), sortOrder: Number(r.sortOrder) || 0,
+    active: r.active !== false, note: String(r.note || ''),
+  };
+}
+
+function ratio_(v) {
+  const n = toNumber_(v);
+  if (n === null) return 100;
+  if (n < 0 || n > 100) throw new Error('按分率は 0〜100 の数字で入力してください。');
+  return n;
+}
+
+function sanitizePreset_(p) {
+  const name = String(p.name || '').trim();
+  if (!name) throw new Error('名前を入力してください。');
+  if (BIZ_KINDS.indexOf(p.kind) < 0) throw new Error('種類が正しくありません。');
+  const account = String(p.account || '').trim();
+  if (!account) throw new Error('勘定科目を選んでください。');
+  return {
+    id: p.id ? String(p.id) : newId_(), name: name, kind: p.kind, account: account,
+    ratio: ratio_(p.ratio), payment: String(p.payment || 'personal'),
+    sortOrder: Number(p.sortOrder) || 0, active: p.active !== false,
+  };
+}
+
+function sanitizeBizEntry_(e) {
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(String(e.date || ''))) throw new Error('日付が正しくありません。');
+  if (BIZ_KINDS.indexOf(e.kind) < 0) throw new Error('種類が正しくありません。');
+  const account = String(e.account || '').trim();
+  if (!account) throw new Error('勘定科目を選んでください。');
+  const amount = toNumber_(e.amount);
+  if (amount === null) throw new Error('金額を入力してください。');
+  return {
+    id: e.id ? String(e.id) : newId_(), date: String(e.date), kind: e.kind, title: String(e.title || '').trim(), account: account,
+    amount: amount, ratio: e.kind === 'income' ? 100 : ratio_(e.ratio),
+    payment: String(e.payment || 'personal'), source: String(e.source || ''),
+    student: String(e.student || '').trim(), memo: String(e.memo || ''),
+    groupId: String(e.groupId || ''), updatedAt: new Date().toISOString(),
+  };
+}
+
+// 指定した科目の実績・予算だけを書き換える（amount が空なら消す）
+function upsertPl_(payload) {
+  const month = checkMonth_(payload.month);
+  const now = new Date().toISOString();
+  [['plEntries', payload.entries || []], ['plBudgets', payload.budgets || []]].forEach(function (pair) {
+    const list = pair[1];
+    if (!list.length) return;
+    const ids = list.map(function (x) { return String(x.categoryId || ''); });
+    const rows = readTable_(pair[0]).filter(function (r) { return !(r.month === month && ids.indexOf(r.categoryId) >= 0); });
+    list.forEach(function (x) {
+      const amount = toNumber_(x.amount);
+      if (amount === null || !x.categoryId) return;
+      rows.push({ month: month, categoryId: String(x.categoryId), amount: amount, updatedAt: now });
+    });
+    writeTable_(pair[0], rows);
+  });
+}
+
+function saveSettings_(list) {
+  const rows = readTable_('settings');
+  (list || []).forEach(function (x) {
+    if (SETTING_KEYS.indexOf(x.key) < 0) return;
+    const v = String(x.value || '').trim();
+    const i = rows.findIndex(function (r) { return r.key === x.key; });
+    if (i >= 0) rows[i].value = v; else rows.push({ key: x.key, value: v });
+  });
+  writeTable_('settings', rows);
 }
 
 function upsert_(sheet, items, sanitize) {
@@ -382,9 +544,21 @@ function deleteMonth_(month) {
 }
 
 // ===== シートの読み書き =====
+// シートを取り出す。新しく増えたシートが無ければ、その場で作る（setup のやり直しは不要）
+function sheet_(name) {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  let sh = ss.getSheetByName(name);
+  if (sh) return sh;
+  if (!SHEETS[name]) throw new Error('シート「' + name + '」がありません。');
+  sh = ss.insertSheet(name);
+  sh.getRange(1, 1, 1, SHEETS[name].length).setValues([SHEETS[name]]).setFontWeight('bold');
+  sh.setFrozenRows(1);
+  if (DEFAULT_ROWS[name]) writeTable_(name, DEFAULT_ROWS[name]);
+  return sh;
+}
+
 function readTable_(name) {
-  const sh = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(name);
-  if (!sh) throw new Error('シート「' + name + '」がありません。setup を実行してください。');
+  const sh = sheet_(name);
   const headers = SHEETS[name];
   const last = sh.getLastRow();
   if (last < 2) return [];
@@ -397,7 +571,7 @@ function readTable_(name) {
       headers.forEach(function (h, i) {
         let v = row[i];
         // シートを直接編集して日付に変換されてしまった場合も、文字列に戻して扱う
-        if (v instanceof Date) v = Utilities.formatDate(v, tz, h === 'month' ? 'yyyy-MM' : 'yyyy-MM-dd');
+        if (v instanceof Date) v = Utilities.formatDate(v, tz, MONTH_FIELDS.indexOf(h) >= 0 ? 'yyyy-MM' : 'yyyy-MM-dd');
         if (NUMBER_FIELDS.indexOf(h) >= 0) obj[h] = toNumber_(v);
         else if (BOOLEAN_FIELDS.indexOf(h) >= 0) obj[h] = v === true || String(v).toUpperCase() === 'TRUE';
         else obj[h] = String(v);
@@ -407,7 +581,7 @@ function readTable_(name) {
 }
 
 function writeTable_(name, rows) {
-  const sh = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(name);
+  const sh = sheet_(name);
   const headers = SHEETS[name];
   const last = sh.getLastRow();
   if (last >= 2) sh.getRange(2, 1, last - 1, headers.length).clearContent();

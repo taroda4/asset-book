@@ -79,7 +79,7 @@ button, input, select { font: inherit; color: inherit; }
     background: var(--surface); border-top: 1px solid var(--border);
     padding: 6px 4px calc(6px + env(safe-area-inset-bottom));
   }
-  .tabs a { flex-direction: column; gap: 0; font-size: 11px; padding: 4px 18px; }
+  .tabs a { flex: 1; flex-direction: column; gap: 0; font-size: 11px; padding: 4px 2px; border-radius: 12px; }
   .tab-ico { font-size: 20px; }
 }
 
@@ -274,4 +274,28 @@ details summary { cursor: pointer; font-weight: 600; font-size: 14px; }
 @media (max-width: 520px) {
   .cat-grid { grid-template-columns: minmax(0, 1fr); }
   .form-actions { flex-wrap: wrap; }
+}
+
+/* ===== 収支・事業 ===== */
+.section-title { font-size: 15px; margin: 18px 0 0; color: var(--text-2); }
+.sub-title { font-size: 13px; margin: 14px 0 4px; color: var(--text-2); }
+.hero .hero-num.neg, .stat-num.neg { color: var(--down); }
+.table-scroll { overflow-x: auto; }
+.pl-table .sec-row td { background: color-mix(in srgb, var(--text-2) 8%, transparent); font-weight: 700; font-size: 13px; color: var(--text-2); }
+.pl-table .total-row td { font-weight: 700; }
+.pl-table .total-row.strong td { border-top: 1px solid var(--axis); background: color-mix(in srgb, var(--accent) 6%, transparent); }
+.link-btn { background: none; border: 0; padding: 0; color: inherit; font: inherit; text-align: left; cursor: pointer; text-decoration: underline dotted; text-underline-offset: 3px; }
+.legend { display: flex; gap: 16px; flex-wrap: wrap; font-size: 13px; color: var(--text-2); margin-top: 8px; }
+.legend > span { display: inline-flex; align-items: center; }
+.biz-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+.stat-row { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+.stat .label { font-size: 13px; color: var(--text-2); }
+.stat-num { font-size: 24px; font-weight: 700; font-variant-numeric: tabular-nums; margin-top: 2px; }
+.badge.up-badge { background: color-mix(in srgb, var(--up) 16%, transparent); color: var(--up); }
+@media (max-width: 640px) {
+  .stat-row { gap: 6px; }
+  .stat .label { font-size: 11px; }
+  .stat-num { font-size: 16px; }
+  .biz-actions .btn { flex: 1 1 100%; }
+  .pl-table { font-size: 13px; }
 }

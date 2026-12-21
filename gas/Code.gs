@@ -68,6 +68,29 @@ function setup() {
   }
 }
 
+// ===== 設定の確認（うまくログインできないときに、Apps Script の画面で実行） =====
+function checkSettings() {
+  const props = PropertiesService.getScriptProperties();
+  const rawClient = props.getProperty('CLIENT_ID');
+  const rawEmail = props.getProperty('ALLOWED_EMAIL');
+  const me = Session.getEffectiveUser().getEmail();
+  const lines = [];
+  lines.push('スクリプト プロパティの名前一覧: ' + JSON.stringify(props.getKeys()));
+  lines.push('CLIENT_ID: ' + (rawClient ? (/\.apps\.googleusercontent\.com$/.test(cleanValue_(rawClient)) ? 'OK' : '形式が違う可能性があります → ' + JSON.stringify(rawClient)) : '未登録です'));
+  if (!rawEmail) {
+    lines.push('ALLOWED_EMAIL: 未登録です');
+  } else {
+    lines.push('ALLOWED_EMAIL（登録されている値そのまま）: ' + JSON.stringify(rawEmail));
+    const odd = Array.from(rawEmail).filter(function (c) { return !/[A-Za-z0-9.@_+\-]/.test(c); });
+    if (odd.length) lines.push('  → 半角英数字以外の文字が入っています: ' + JSON.stringify(odd.join('')) + '（自動で補正して比較します）');
+    lines.push('このスクリプトの持ち主のアカウント: ' + me);
+    lines.push(normalizeEmail_(rawEmail) === normalizeEmail_(me)
+      ? '判定: 一致しています。このアカウントでログインすれば利用できます。'
+      : '判定: 一致していません。ALLOWED_EMAIL を ' + me + ' に直してください。');
+  }
+  Logger.log(lines.join('\n'));
+}
+
 // ===== 入口 =====
 function doGet() {
   return json_({ ok: true, message: 'マイ資産帳 API は動いています。' });
@@ -105,10 +128,8 @@ function handle_(action, payload) {
 // ===== ログイン確認 =====
 function verifyToken_(token) {
   const props = PropertiesService.getScriptProperties();
-  // 前後の空白や引用符（' "）が入っていても動くように取り除く
-  const clean = function (v) { return String(v || '').trim().replace(/^['"“”‘’]+|['"“”‘’]+$/g, '').trim(); };
-  const clientId = clean(props.getProperty('CLIENT_ID'));
-  const allowed = clean(props.getProperty('ALLOWED_EMAIL'));
+  const clientId = cleanValue_(props.getProperty('CLIENT_ID'));
+  const allowed = normalizeEmail_(props.getProperty('ALLOWED_EMAIL'));
   if (!clientId || !allowed) {
     throw appError_('CONFIG', 'サーバーの設定が終わっていません（スクリプト プロパティを確認してください）。');
   }
@@ -128,7 +149,7 @@ function verifyToken_(token) {
   if (info.aud !== clientId) throw appError_('AUTH', 'ログイン情報が正しくありません。');
   if (String(info.email_verified) !== 'true') throw appError_('AUTH', 'メールアドレスが確認されていないアカウントです。');
   const email = String(info.email || '').toLowerCase();
-  if (email !== allowed.toLowerCase()) {
+  if (normalizeEmail_(email) !== allowed) {
     throw appError_('FORBIDDEN', 'このアカウント（' + email + '）では利用できません。スクリプト プロパティ ALLOWED_EMAIL と同じアカウントでログインしてください。');
   }
   const ttl = Math.min(600, Number(info.exp) - Math.floor(Date.now() / 1000));
@@ -289,6 +310,28 @@ function toNumber_(v) {
   if (s === '') return null;
   const n = Number(s);
   return isFinite(n) ? n : null;
+}
+
+// 前後の空白・引用符や、見えない文字を取り除く
+function cleanValue_(v) {
+  return String(v || '')
+    .normalize('NFKC')
+    .replace(/[\s\u200B-\u200D\u2060\uFEFF]/g, '')
+    .replace(/^['"“”‘’]+|['"“”‘’]+$/g, '');
+}
+
+// メールアドレスを比較しやすい形にそろえる（全角→半角、大文字→小文字、Gmail のドットや +以降は無視）
+function normalizeEmail_(v) {
+  const s = cleanValue_(v).replace(/^mailto:/i, '').toLowerCase();
+  const at = s.lastIndexOf('@');
+  if (at < 0) return s;
+  let local = s.slice(0, at);
+  let domain = s.slice(at + 1);
+  if (domain === 'gmail.com' || domain === 'googlemail.com') {
+    local = local.split('+')[0].replace(/\./g, '');
+    domain = 'gmail.com';
+  }
+  return local + '@' + domain;
 }
 
 function newId_() {

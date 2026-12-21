@@ -20,7 +20,12 @@ const SHEETS = {
 const NUMBER_FIELDS = ['amount', 'sortOrder', 'rate', 'expiryAmount'];
 const BOOLEAN_FIELDS = ['active', 'includeInTotal'];
 
-const ACCOUNT_TYPES = ['bank', 'securities', 'nisa', 'ideco', 'cash', 'emoney', 'crypto', 'other', 'loan'];
+const ACCOUNT_TYPES = ['bank', 'securities', 'nisa', 'ideco', 'cash', 'emoney', 'crypto', 'insurance', 'realestate', 'other', 'loan'];
+
+// 暗証番号ロックの設定
+const PIN_IDLE_SEC = 600;   // 10分間操作がなければロック
+const PIN_MAX_FAILS = 5;    // 5回続けて間違えたら
+const PIN_LOCK_SEC = 900;   // 15分間ロック
 const POINT_KINDS = ['point', 'mile'];
 
 const DEFAULT_POINTS = [
@@ -88,6 +93,7 @@ function checkSettings() {
       ? '判定: 一致しています。このアカウントでログインすれば利用できます。'
       : '判定: 一致していません。ALLOWED_EMAIL を ' + me + ' に直してください。');
   }
+  lines.push('暗証番号: ' + (props.getProperty('PIN_HASH') ? '設定済み' : '未設定（アプリを開くと設定画面になります）'));
   Logger.log(lines.join('\n'));
 }
 
@@ -100,12 +106,103 @@ function doPost(e) {
   try {
     const req = JSON.parse((e && e.postData && e.postData.contents) || '{}');
     verifyToken_(req.token);
-    const data = handle_(req.action, req.payload || {});
+    const data = handleWithPin_(req.action, req.payload || {}, req.session);
     return json_({ ok: true, data: data });
   } catch (err) {
     const code = err && err.code ? err.code : 'ERROR';
     return json_({ ok: false, code: code, error: String(err && err.message ? err.message : err) });
   }
+}
+
+// ===== 暗証番号 =====
+function handleWithPin_(action, payload, session) {
+  if (action === 'pinStatus') return { pinSet: !!pinProps_().getProperty('PIN_HASH') };
+  if (action === 'unlock') return withSession_(unlock_(payload.pin));
+  if (action === 'setPin') return withSession_(setPin_(payload));
+  requirePin_(session);
+  return handle_(action, payload);
+}
+
+function pinProps_() { return PropertiesService.getScriptProperties(); }
+
+function withSession_(session) {
+  const data = getAll_();
+  data.session = session;
+  return data;
+}
+
+function newSession_() {
+  const session = Utilities.getUuid() + Utilities.getUuid();
+  CacheService.getScriptCache().put('pin_' + hash_(session), '1', PIN_IDLE_SEC);
+  return session;
+}
+
+function requirePin_(session) {
+  if (!pinProps_().getProperty('PIN_HASH')) throw appError_('PIN_SETUP', '最初に暗証番号を設定してください。');
+  const cache = CacheService.getScriptCache();
+  const key = session ? 'pin_' + hash_(String(session)) : '';
+  if (!key || !cache.get(key)) throw appError_('PIN_REQUIRED', '暗証番号を入力してください。');
+  cache.put(key, '1', PIN_IDLE_SEC); // 操作するたびに10分延長
+}
+
+function pinHash_(pin, salt) {
+  let h = salt + ':' + pin;
+  for (let i = 0; i < 100; i++) h = hash_(h);
+  return h;
+}
+
+// 暗証番号を照合する（間違いの回数を数え、上限を超えたらロック）
+function checkPin_(pin) {
+  const props = pinProps_();
+  const now = Math.floor(Date.now() / 1000);
+  const lockUntil = Number(props.getProperty('PIN_LOCK_UNTIL') || 0);
+  if (lockUntil > now) {
+    throw appError_('PIN_LOCKED', '暗証番号を続けて間違えたため、あと約' + Math.ceil((lockUntil - now) / 60) + '分間は入力できません。');
+  }
+  if (pinHash_(String(pin || ''), props.getProperty('PIN_SALT')) === props.getProperty('PIN_HASH')) {
+    props.deleteProperty('PIN_FAILS');
+    return;
+  }
+  const fails = Number(props.getProperty('PIN_FAILS') || 0) + 1;
+  if (fails >= PIN_MAX_FAILS) {
+    props.setProperty('PIN_LOCK_UNTIL', String(now + PIN_LOCK_SEC));
+    props.deleteProperty('PIN_FAILS');
+    throw appError_('PIN_LOCKED', '暗証番号を' + PIN_MAX_FAILS + '回間違えたため、15分間は入力できません。');
+  }
+  props.setProperty('PIN_FAILS', String(fails));
+  throw appError_('PIN_WRONG', '暗証番号が違います（あと' + (PIN_MAX_FAILS - fails) + '回間違えると15分間ロックされます）。');
+}
+
+function unlock_(pin) {
+  if (!pinProps_().getProperty('PIN_HASH')) throw appError_('PIN_SETUP', '最初に暗証番号を設定してください。');
+  const lock = LockService.getScriptLock();
+  lock.waitLock(20000);
+  try { checkPin_(pin); } finally { lock.releaseLock(); }
+  return newSession_();
+}
+
+function setPin_(payload) {
+  const pin = String(payload.pin || '');
+  if (!/^\d{6}$/.test(pin)) throw new Error('暗証番号は数字6桁で入力してください。');
+  const props = pinProps_();
+  const lock = LockService.getScriptLock();
+  lock.waitLock(20000);
+  try {
+    if (props.getProperty('PIN_HASH')) checkPin_(payload.currentPin); // 変更時は今の番号が必要
+    const salt = Utilities.getUuid();
+    props.setProperties({ PIN_SALT: salt, PIN_HASH: pinHash_(pin, salt) });
+  } finally {
+    lock.releaseLock();
+  }
+  return newSession_();
+}
+
+// 暗証番号を忘れたとき：Apps Script の画面でこの関数を実行すると、暗証番号が消えます。
+// そのあとアプリを開くと、新しい暗証番号を設定する画面になります。
+function resetPin() {
+  const props = pinProps_();
+  ['PIN_HASH', 'PIN_SALT', 'PIN_FAILS', 'PIN_LOCK_UNTIL'].forEach(function (k) { props.deleteProperty(k); });
+  Logger.log('暗証番号をリセットしました。アプリを開いて、新しい暗証番号を設定してください。');
 }
 
 function handle_(action, payload) {

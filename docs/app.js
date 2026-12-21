@@ -13,8 +13,10 @@
     { id: 'ideco', label: 'iDeCo', group: 'ideco' },
     { id: 'cash', label: '現金', group: 'cash' },
     { id: 'emoney', label: '電子マネー・残高', group: 'cash' },
-    { id: 'crypto', label: '暗号資産', group: 'crypto' },
-    { id: 'other', label: 'その他の資産', group: 'other' },
+    { id: 'crypto', label: '暗号資産', group: 'other' },
+    { id: 'insurance', label: '保険（貯蓄型）', group: 'other' },
+    { id: 'realestate', label: '不動産', group: 'realestate' },
+    { id: 'other', label: 'その他の資産（金・FXなど）', group: 'other' },
     { id: 'loan', label: '負債（ローン・未払い）', group: 'loan' },
   ];
   const TYPE = Object.fromEntries(ACCOUNT_TYPES.map((t) => [t.id, t]));
@@ -26,9 +28,9 @@
     { id: 'nisa', label: 'NISA', color: '--s3' },
     { id: 'ideco', label: 'iDeCo', color: '--s4' },
     { id: 'cash', label: '現金・電子マネー', color: '--s5' },
-    { id: 'crypto', label: '暗号資産', color: '--s6' },
-    { id: 'points', label: 'ポイント・マイル', color: '--s7' },
-    { id: 'other', label: 'その他', color: '--s8' },
+    { id: 'points', label: 'ポイント・マイル', color: '--s6' },
+    { id: 'realestate', label: '不動産', color: '--s7' },
+    { id: 'other', label: 'その他（保険・金・FX・暗号資産など）', color: '--s8' },
   ];
   const POINT_KINDS = { point: 'ポイント', mile: 'マイル' };
 
@@ -84,12 +86,13 @@
   const Auth = {
     key: 'assetbook_token',
     token: null,
-    expOf(t) {
+    payloadOf(t) {
       try {
-        const p = JSON.parse(decodeURIComponent(escape(atob(t.split('.')[1].replace(/-/g, '+').replace(/_/g, '/')))));
-        return p.exp || 0;
-      } catch (e) { return 0; }
+        return JSON.parse(decodeURIComponent(escape(atob(t.split('.')[1].replace(/-/g, '+').replace(/_/g, '/')))));
+      } catch (e) { return {}; }
     },
+    expOf(t) { return this.payloadOf(t).exp || 0; },
+    email() { return this.token ? this.payloadOf(this.token).email || '' : ''; },
     load() {
       const t = localStorage.getItem(this.key);
       if (t && this.expOf(t) > Date.now() / 1000 + 60) this.token = t;
@@ -102,6 +105,7 @@
 
   function showLogin(message) {
     Auth.clear();
+    lockData();
     $('#tabs').hidden = true;
     document.querySelectorAll('.view').forEach((v) => { v.hidden = v.id !== 'view-login'; });
     $('#login-message').textContent = message || '';
@@ -136,7 +140,7 @@
       const res = await fetch(CONFIG.GAS_URL, {
         method: 'POST',
         headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-        body: JSON.stringify({ token: Auth.token, action, payload: payload || {} }),
+        body: JSON.stringify({ token: Auth.token, session: state.pinSession, action, payload: payload || {} }),
       });
       if (!res.ok) throw new Error('サーバーとの通信に失敗しました（' + res.status + '）');
       const json = await res.json();
@@ -155,11 +159,14 @@
     busy(true, busyText);
     try {
       const data = await Api.call(action, payload);
+      if (data && data.session) state.pinSession = data.session;
       if (data) state.data = normalize(data);
       if (okText) toast(okText);
       return true;
     } catch (e) {
       if (e.code === 'AUTH') { showLogin(e.message); return false; }
+      if (e.code === 'PIN_SETUP') { showPin('setup'); return false; }
+      if (e.code === 'PIN_REQUIRED') { showPin('unlock', state.pinSession ? '10分間操作がなかったため、ロックしました。' : ''); return false; }
       if (e.code === 'FORBIDDEN') {
         if (window.google && google.accounts) google.accounts.id.disableAutoSelect();
         showLogin(e.message);
@@ -647,7 +654,12 @@
         ${DEMO
           ? `<p class="muted">デモモードで動いています。本番の設定（config.js）をすると、Google ログインとスプレッドシート保存に切り替わります。</p>
              <button class="btn danger" id="reset-demo">デモデータを最初の状態に戻す</button>`
-          : `<button class="btn" id="logout">ログアウト</button>`}
+          : `<p class="muted">ログイン中：${esc(Auth.email())}</p>
+             <div style="display:flex;gap:8px;flex-wrap:wrap">
+               <button class="btn" id="change-pin">暗証番号を変更</button>
+               <button class="btn" id="logout">ログアウト</button>
+             </div>
+             <p class="muted" style="margin-top:10px">ログアウトすると、次回はアカウントの選択からやり直しになります。</p>`}
       </div>
     `;
 
@@ -664,10 +676,8 @@
         renderSettings();
       });
     } else {
-      $('#logout').addEventListener('click', () => {
-        if (window.google && google.accounts) google.accounts.id.disableAutoSelect();
-        showLogin('ログアウトしました。');
-      });
+      $('#logout').addEventListener('click', logout);
+      $('#change-pin').addEventListener('click', changePin);
     }
   }
 
@@ -887,14 +897,121 @@
     },
   };
 
+  // ===== 暗証番号ロック =====
+  const IDLE_MS = 10 * 60 * 1000; // 10分間操作がなければロック
+  let lastActive = Date.now();
+
+  // 画面とメモリから資産データを消す
+  function lockData() {
+    state.pinSession = null;
+    state.data = { accounts: [], balances: [], points: [], pointBalances: [] };
+    destroyCharts();
+    ['#view-home', '#view-input', '#view-settings'].forEach((id) => { $(id).innerHTML = ''; });
+    const dlg = $('#edit-dialog');
+    if (dlg.open) dlg.close();
+  }
+
+  function logout() {
+    const email = Auth.email();
+    showLogin('ログアウトしました。');
+    // Google の部品を読み込んでから、このアプリへのログイン許可を取り消す（次回は自動ログインしない）
+    loadGsi().then(() => {
+      google.accounts.id.disableAutoSelect();
+      if (email) google.accounts.id.revoke(email, () => {});
+    }).catch(() => {});
+  }
+
+  function showPin(mode, message) {
+    lockData();
+    $('#tabs').hidden = true;
+    document.querySelectorAll('.view').forEach((v) => { v.hidden = v.id !== 'view-pin'; });
+    const setup = mode === 'setup';
+    const root = $('#view-pin');
+    const pinInput = (id, label) => `<input type="password" inputmode="numeric" pattern="[0-9]*" maxlength="6" autocomplete="off" class="pin-input" id="${id}" aria-label="${label}" placeholder="${label}">`;
+    root.innerHTML = `
+      <div class="card login-card">
+        <h1>${setup ? '暗証番号の設定' : '🔒 ロック中'}</h1>
+        <p>${setup ? '他の人に見られないよう、<strong>数字6桁</strong>の暗証番号を設定してください。<br>次回から、アプリを開くときに入力します。' : '数字6桁の暗証番号を入力してください。'}</p>
+        <form id="pin-form" class="form-grid" style="margin:16px 0">
+          ${pinInput('pin1', setup ? '新しい暗証番号' : '暗証番号')}
+          ${setup ? pinInput('pin2', 'もう一度入力') : ''}
+          <button class="btn primary">${setup ? '設定する' : 'ロックを解除'}</button>
+        </form>
+        <p id="pin-message" class="login-message" role="alert">${esc(message || '')}</p>
+        <button type="button" class="btn small" id="pin-logout">ログアウト</button>
+      </div>`;
+    const p1 = $('#pin1'), p2 = $('#pin2');
+    p1.focus();
+    const submit = () => {
+      const a = p1.value, b = p2 ? p2.value : a;
+      if (!/^\d{6}$/.test(a)) { $('#pin-message').textContent = '数字6桁で入力してください。'; p1.focus(); return; }
+      if (a !== b) { $('#pin-message').textContent = '2回の入力が一致しません。'; p2.value = ''; p2.focus(); return; }
+      submitPin(setup ? 'setPin' : 'unlock', { pin: a });
+    };
+    $('#pin-form').addEventListener('submit', (e) => { e.preventDefault(); submit(); });
+    if (!setup) p1.addEventListener('input', () => { if (/^\d{6}$/.test(p1.value)) submit(); });
+    $('#pin-logout').addEventListener('click', logout);
+  }
+
+  async function submitPin(action, payload) {
+    if (state.inFlight) return;
+    state.inFlight = true;
+    busy(true, '確認中…');
+    try {
+      const data = await Api.call(action, payload);
+      state.pinSession = data.session;
+      state.data = normalize(data);
+      enterApp();
+    } catch (e) {
+      if (e.code === 'AUTH' || e.code === 'FORBIDDEN') { showLogin(e.message); return; }
+      $('#pin-message').textContent = e.message || String(e);
+      document.querySelectorAll('.pin-input').forEach((i) => { i.value = ''; });
+      $('#pin1').focus();
+    } finally {
+      state.inFlight = false;
+      busy(false);
+    }
+  }
+
+  function changePin() {
+    const pinInput = (name, label) => `<label>${label}<input type="password" inputmode="numeric" pattern="[0-9]*" maxlength="6" autocomplete="off" name="${name}" class="pin-input"></label>`;
+    openDialog(`
+      <h2>暗証番号を変更</h2>
+      <div class="form-grid">
+        ${pinInput('current', '今の暗証番号')}
+        ${pinInput('pin1', '新しい暗証番号（数字6桁）')}
+        ${pinInput('pin2', '新しい暗証番号（もう一度）')}
+      </div>
+      ${dialogActions(true)}
+    `, async (fd) => {
+      const cur = String(fd.get('current')), a = String(fd.get('pin1')), b = String(fd.get('pin2'));
+      if (!/^\d{6}$/.test(a)) { toast('新しい暗証番号は数字6桁で入力してください', true); return false; }
+      if (a !== b) { toast('新しい暗証番号が一致しません', true); return false; }
+      return run('setPin', { currentPin: cur, pin: a }, '変更中…', '暗証番号を変更しました');
+    });
+  }
+
+  function enterApp() {
+    lastActive = Date.now();
+    $('#tabs').hidden = false;
+    route();
+  }
+
+  function checkIdle() {
+    if (DEMO || !state.pinSession) return;
+    if (Date.now() - lastActive > IDLE_MS) showPin('unlock', '10分間操作がなかったため、ロックしました。');
+  }
+  ['pointerdown', 'keydown', 'touchstart', 'wheel'].forEach((ev) => window.addEventListener(ev, () => { checkIdle(); lastActive = Date.now(); }, { passive: true, capture: true }));
+  document.addEventListener('visibilitychange', () => { if (!document.hidden) checkIdle(); });
+  setInterval(checkIdle, 15000);
+
   // ===== 起動 =====
   async function start() {
     if (!DEMO && !Auth.token) { showLogin(); return; }
     $('#login-message').textContent = '';
     const ok = await run('getAll', {}, '読み込み中…');
     if (!ok) return;
-    $('#tabs').hidden = false;
-    route();
+    enterApp();
   }
 
   window.addEventListener('hashchange', () => { if (!$('#tabs').hidden) route(); });

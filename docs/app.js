@@ -63,6 +63,8 @@
     const t = new Date(); t.setHours(0, 0, 0, 0);
     return Math.round((new Date(y, m - 1, d) - t) / 86400000);
   };
+  // 新しく作る口座・ポイントの ID は画面側で決める（2回送られても同じものの上書きになる）
+  const newId = () => (crypto.randomUUID ? crypto.randomUUID() : String(Math.random()) + Date.now()).replace(/[^0-9a-z]/gi, '').slice(0, 10);
   const bySort = (a, b) => (a.sortOrder || 0) - (b.sortOrder || 0) || a.name.localeCompare(b.name, 'ja');
 
   function toast(msg, isError) {
@@ -148,6 +150,8 @@
   };
 
   async function run(action, payload, busyText, okText) {
+    if (state.inFlight) return false; // 保存中の二重送信を防ぐ
+    state.inFlight = true;
     busy(true, busyText);
     try {
       const data = await Api.call(action, payload);
@@ -164,6 +168,7 @@
       toast(e.message || String(e), true);
       return false;
     } finally {
+      state.inFlight = false;
       busy(false);
     }
   }
@@ -676,16 +681,34 @@
     if (ok) renderSettings();
   }
 
-  function openDialog(html, onSubmit) {
+  function openDialog(html, onSubmit, onDelete) {
     const dlg = $('#edit-dialog');
     const form = $('#edit-form');
     form.innerHTML = html;
-    form.onsubmit = async (e) => {
-      e.preventDefault();
-      const ok = await onSubmit(new FormData(form));
-      if (ok) dlg.close();
+    let working = false;
+    const lock = async (btn, label, fn) => {
+      if (working) return;
+      working = true;
+      const buttons = form.querySelectorAll('button');
+      const original = btn.textContent;
+      buttons.forEach((b) => { b.disabled = true; });
+      btn.textContent = label;
+      try {
+        if (await fn()) dlg.close();
+      } finally {
+        working = false;
+        buttons.forEach((b) => { b.disabled = false; });
+        btn.textContent = original;
+      }
     };
-    form.querySelector('[data-cancel]').addEventListener('click', () => dlg.close());
+    form.onsubmit = (e) => {
+      e.preventDefault();
+      lock(form.querySelector('button.primary'), '保存中…', () => onSubmit(new FormData(form)));
+    };
+    form.querySelector('[data-cancel]').addEventListener('click', () => { if (!working) dlg.close(); });
+    dlg.oncancel = (e) => { if (working) e.preventDefault(); };
+    const del = form.querySelector('[data-delete]');
+    if (del) del.addEventListener('click', () => lock(del, '削除中…', onDelete));
     dlg.showModal();
     const first = form.querySelector('input[type="text"]');
     if (first) first.focus();
@@ -706,16 +729,25 @@
         <label class="check"><input type="checkbox" name="active" ${a.active ? 'checked' : ''}> 入力画面に表示する</label>
       </div>
       <p class="muted">負債（ローンなど）は残高をプラスの数字で入力すると、総資産から差し引かれます。</p>
-      <div class="form-actions"><button type="button" class="btn" data-cancel>キャンセル</button><button class="btn primary">保存</button></div>
+      ${dialogActions(isNew)}
     `, async (fd) => {
       const item = {
-        id: a.id, name: String(fd.get('name')).trim(), type: fd.get('type'),
+        id: a.id || newId(), name: String(fd.get('name')).trim(), type: fd.get('type'),
         institution: String(fd.get('institution')).trim(), note: String(fd.get('note')),
         active: fd.get('active') === 'on',
         sortOrder: a.sortOrder || (Math.max(0, ...state.data.accounts.map((x) => x.sortOrder || 0)) + 1),
       };
       if (!item.name) { toast('口座の名前を入力してください', true); return false; }
       const ok = await run('saveAccounts', { accounts: [item] }, '保存中…', '保存しました');
+      if (ok) renderSettings();
+      return ok;
+    }, async () => {
+      const n = new Set(state.data.balances.filter((b) => b.accountId === a.id).map((b) => b.month)).size;
+      const msg = `「${a.name}」を削除します。` + (n
+        ? `\n\nこの口座の過去 ${n} か月分の残高の記録も削除され、過去の総資産の金額も変わります。\n過去の記録を残したい場合は「キャンセル」を押して、「入力画面に表示する」のチェックを外してください。`
+        : '') + '\n\n削除してよろしいですか？';
+      if (!confirm(msg)) return false;
+      const ok = await run('deleteAccount', { id: a.id }, '削除中…', '削除しました');
       if (ok) renderSettings();
       return ok;
     });
@@ -735,11 +767,11 @@
         <label class="check"><input type="checkbox" name="includeInTotal" ${p.includeInTotal ? 'checked' : ''}> 総資産に含める</label>
         <label class="check"><input type="checkbox" name="active" ${p.active ? 'checked' : ''}> 入力画面に表示する</label>
       </div>
-      <div class="form-actions"><button type="button" class="btn" data-cancel>キャンセル</button><button class="btn primary">保存</button></div>
+      ${dialogActions(isNew)}
     `, async (fd) => {
       const rate = Number(fd.get('rate'));
       const item = {
-        id: p.id, name: String(fd.get('name')).trim(), kind: fd.get('kind'),
+        id: p.id || newId(), name: String(fd.get('name')).trim(), kind: fd.get('kind'),
         rate: Number.isFinite(rate) && rate >= 0 ? rate : 1,
         includeInTotal: fd.get('includeInTotal') === 'on', active: fd.get('active') === 'on',
         sortOrder: p.sortOrder || (Math.max(0, ...state.data.points.map((x) => x.sortOrder || 0)) + 1),
@@ -748,7 +780,24 @@
       const ok = await run('savePoints', { points: [item] }, '保存中…', '保存しました');
       if (ok) renderSettings();
       return ok;
+    }, async () => {
+      const n = new Set(state.data.pointBalances.filter((b) => b.pointId === p.id).map((b) => b.month)).size;
+      const msg = `「${p.name}」を削除します。` + (n
+        ? `\n\n過去 ${n} か月分の残高の記録も削除され、過去の総資産の金額も変わります。\n過去の記録を残したい場合は「キャンセル」を押して、「入力画面に表示する」のチェックを外してください。`
+        : '') + '\n\n削除してよろしいですか？';
+      if (!confirm(msg)) return false;
+      const ok = await run('deletePoint', { id: p.id }, '削除中…', '削除しました');
+      if (ok) renderSettings();
+      return ok;
     });
+  }
+
+  function dialogActions(isNew) {
+    return `<div class="form-actions">
+      ${isNew ? '' : '<button type="button" class="btn danger" data-delete style="margin-right:auto">削除</button>'}
+      <button type="button" class="btn" data-cancel>キャンセル</button>
+      <button class="btn primary">保存</button>
+    </div>`;
   }
 
   // ===== デモモード（この端末のブラウザにだけ保存） =====
@@ -818,6 +867,14 @@
         case 'saveMonth':
           db.balances = db.balances.filter((b) => b.month !== p.month).concat(p.balances.map((b) => ({ ...b, month: p.month })));
           db.pointBalances = db.pointBalances.filter((b) => b.month !== p.month).concat(p.pointBalances.map((b) => ({ ...b, month: p.month })));
+          break;
+        case 'deleteAccount':
+          db.accounts = db.accounts.filter((a) => a.id !== p.id);
+          db.balances = db.balances.filter((b) => b.accountId !== p.id);
+          break;
+        case 'deletePoint':
+          db.points = db.points.filter((x) => x.id !== p.id);
+          db.pointBalances = db.pointBalances.filter((b) => b.pointId !== p.id);
           break;
         case 'deleteMonth':
           db.balances = db.balances.filter((b) => b.month !== p.month);

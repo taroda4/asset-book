@@ -120,6 +120,10 @@ function handle_(action, payload) {
       return withLock_(function () { saveMonth_(payload); });
     case 'deleteMonth':
       return withLock_(function () { deleteMonth_(payload.month); });
+    case 'deleteAccount':
+      return withLock_(function () { deleteItem_('accounts', 'balances', 'accountId', payload.id); });
+    case 'deletePoint':
+      return withLock_(function () { deleteItem_('points', 'pointBalances', 'pointId', payload.id); });
     default:
       throw new Error('不明な操作です: ' + action);
   }
@@ -231,6 +235,14 @@ function saveMonth_(payload) {
     });
   });
   writeTable_('pointBalances', pbs);
+}
+
+// 口座（またはポイント）と、その残高の記録をまとめて削除する
+function deleteItem_(sheet, balanceSheet, key, id) {
+  id = String(id || '');
+  if (!id) throw new Error('削除する対象が指定されていません。');
+  writeTable_(sheet, readTable_(sheet).filter(function (r) { return r.id !== id; }));
+  writeTable_(balanceSheet, readTable_(balanceSheet).filter(function (r) { return r[key] !== id; }));
 }
 
 function deleteMonth_(month) {

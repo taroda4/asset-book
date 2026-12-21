@@ -92,6 +92,7 @@ button, input, select { font: inherit; color: inherit; }
 /* ===== レイアウト ===== */
 main { max-width: 1080px; margin: 0 auto; padding: 16px; }
 .view { display: grid; gap: 16px; }
+.view > *, .grid-2 > * { min-width: 0; }
 .grid-2 { display: grid; gap: 16px; grid-template-columns: 1fr 1fr; }
 @media (max-width: 860px) { .grid-2 { grid-template-columns: 1fr; } }
 
@@ -117,6 +118,7 @@ main { max-width: 1080px; margin: 0 auto; padding: 16px; }
 .delta.up { color: var(--up); }
 .delta.down { color: var(--down); }
 .delta.flat { color: var(--text-2); }
+@media (max-width: 520px) { .delta .pct { display: block; font-size: 12px; } }
 
 /* ===== 表 ===== */
 table { width: 100%; border-collapse: collapse; }
@@ -280,7 +282,8 @@ details summary { cursor: pointer; font-weight: 600; font-size: 14px; }
 .section-title { font-size: 15px; margin: 18px 0 0; color: var(--text-2); }
 .sub-title { font-size: 13px; margin: 14px 0 4px; color: var(--text-2); }
 .hero .hero-num.neg, .stat-num.neg { color: var(--down); }
-.table-scroll { overflow-x: auto; }
+.table-scroll { overflow-x: auto; max-width: 100%; }
+.card, details { min-width: 0; }
 .pl-table .sec-row td { background: color-mix(in srgb, var(--text-2) 8%, transparent); font-weight: 700; font-size: 13px; color: var(--text-2); }
 .pl-table .total-row td { font-weight: 700; }
 .pl-table .total-row.strong td { border-top: 1px solid var(--axis); background: color-mix(in srgb, var(--accent) 6%, transparent); }
@@ -298,4 +301,16 @@ details summary { cursor: pointer; font-weight: 600; font-size: 14px; }
   .stat-num { font-size: 16px; }
   .biz-actions .btn { flex: 1 1 100%; }
   .pl-table { font-size: 13px; }
+}
+.csv-table select, .csv-table input { min-width: 200px; }
+.csv-table td { vertical-align: top; }
+@media (max-width: 640px) {
+  .csv-table, .csv-table tbody, .csv-table tfoot, .csv-table tr, .csv-table td { display: block; width: 100%; }
+  .csv-table thead { display: none; }
+  .csv-table tr { padding: 10px 0; border-bottom: 1px solid var(--grid); }
+  .csv-table td { border: 0; padding: 2px 0; }
+  .csv-table td.num { display: flex; justify-content: space-between; text-align: right; }
+  .csv-table td.num::before { content: attr(data-label); color: var(--text-2); font-weight: 400; }
+  .csv-table td.csv-pick:empty { display: none; }
+  .csv-table select, .csv-table input { min-width: 0; width: 100%; }
 }

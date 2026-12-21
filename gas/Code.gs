@@ -12,7 +12,7 @@
 // ===== シートの定義 =====
 const SHEETS = {
   accounts: ['id', 'name', 'type', 'institution', 'sortOrder', 'active', 'note'],
-  balances: ['month', 'accountId', 'amount', 'updatedAt'],
+  balances: ['month', 'accountId', 'amount', 'updatedAt', 'cost', 'quantity'],
   points: ['id', 'name', 'kind', 'rate', 'includeInTotal', 'sortOrder', 'active'],
   pointBalances: ['month', 'pointId', 'amount', 'expiry', 'expiryAmount', 'updatedAt'],
   // 家計の収支
@@ -24,9 +24,11 @@ const SHEETS = {
   bizEntries: ['id', 'date', 'kind', 'title', 'account', 'amount', 'ratio', 'payment', 'source', 'student', 'memo', 'groupId', 'updatedAt'],
   bizPresets: ['id', 'name', 'kind', 'account', 'ratio', 'payment', 'sortOrder', 'active'],
   settings: ['key', 'value'],
+  // 証券会社の CSV の銘柄と、アプリの口座の対応
+  csvMap: ['key', 'accountId'],
 };
 
-const NUMBER_FIELDS = ['amount', 'sortOrder', 'rate', 'expiryAmount', 'budget', 'ratio', 'cycle'];
+const NUMBER_FIELDS = ['amount', 'sortOrder', 'rate', 'expiryAmount', 'budget', 'ratio', 'cycle', 'cost', 'quantity'];
 const MONTH_FIELDS = ['month', 'startMonth'];
 const PL_SECTIONS = ['income', 'fixed', 'variable', 'invest'];
 const BIZ_KINDS = ['income', 'expense'];
@@ -283,6 +285,19 @@ function handle_(action, payload) {
       return withLock_(function () { upsert_('bizPresets', payload.bizPresets, sanitizePreset_); });
     case 'deleteBizPreset':
       return withLock_(function () { writeTable_('bizPresets', readTable_('bizPresets').filter(function (r) { return r.id !== String(payload.id); })); });
+    case 'saveCsvMap':
+      withLock_(function () {
+        const rows = readTable_('csvMap');
+        (payload.items || []).forEach(function (x) {
+          const key = String(x.key || '');
+          if (!key) return;
+          const i = rows.findIndex(function (r) { return r.key === key; });
+          const item = { key: key, accountId: String(x.accountId || '') };
+          if (i >= 0) rows[i] = item; else rows.push(item);
+        });
+        writeTable_('csvMap', rows);
+      }, true);
+      return { saved: true };
     case 'saveSettings':
       return withLock_(function () { saveSettings_(payload.settings); });
     case 'deleteAccount':
@@ -339,6 +354,7 @@ function getAll_() {
     bizEntries: readTable_('bizEntries'),
     bizPresets: readTable_('bizPresets'),
     settings: readTable_('settings'),
+    csvMap: readTable_('csvMap'),
   };
 }
 
@@ -483,7 +499,7 @@ function saveMonth_(payload) {
   (payload.balances || []).forEach(function (b) {
     const amount = toNumber_(b.amount);
     if (amount === null || !b.accountId) return;
-    balances.push({ month: month, accountId: String(b.accountId), amount: amount, updatedAt: now });
+    balances.push({ month: month, accountId: String(b.accountId), amount: amount, updatedAt: now, cost: toNumber_(b.cost), quantity: toNumber_(b.quantity) });
   });
   writeTable_('balances', balances);
 
@@ -511,7 +527,7 @@ function upsertMonth_(payload) {
     bl.forEach(function (b) {
       const amount = toNumber_(b.amount);
       if (amount === null || !b.accountId) return;
-      rows.push({ month: month, accountId: String(b.accountId), amount: amount, updatedAt: now });
+      rows.push({ month: month, accountId: String(b.accountId), amount: amount, updatedAt: now, cost: toNumber_(b.cost), quantity: toNumber_(b.quantity) });
     });
     writeTable_('balances', rows);
   }
@@ -583,6 +599,7 @@ function readTable_(name) {
 function writeTable_(name, rows) {
   const sh = sheet_(name);
   const headers = SHEETS[name];
+  sh.getRange(1, 1, 1, headers.length).setValues([headers]);
   const last = sh.getLastRow();
   if (last >= 2) sh.getRange(2, 1, last - 1, headers.length).clearContent();
   if (!rows.length) return;

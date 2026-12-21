@@ -47,7 +47,7 @@
   // 事業の勘定科目
   const BIZ_ACCOUNTS = {
     income: ['売上高', '雑収入'],
-    expense: ['支払手数料', '通信費', '消耗品費', '工具器具備品', '広告宣伝費', '旅費交通費', '地代家賃', '外注費', '会議費', '接待交際費', '水道光熱費', '利子割引料', '減価償却費', '新聞図書費', '研修費', '雑費'],
+    expense: ['開業費', '加盟金（繰延資産）', '支払手数料', '通信費', '消耗品費', '工具器具備品', '広告宣伝費', '旅費交通費', '地代家賃', '外注費', '会議費', '接待交際費', '水道光熱費', '利子割引料', '減価償却費', '新聞図書費', '研修費', '雑費'],
   };
   // 支払い方法（経費）と、帳簿での相手科目
   const PAYMENTS = {
@@ -55,13 +55,13 @@
     bizcash: { label: '事業用の現金', contra: '現金' },
     bizbank: { label: '事業用の口座', contra: '普通預金' },
     bizcard: { label: '事業用のカード', contra: '未払金' },
-    offset: { label: '本部の入金から差し引き', contra: '事業主借' },
+    offset: { label: '売上の入金から差し引き（本部・Square）', contra: '事業主借' },
   };
   const DEPOSITS = {
     personal: { contra: '事業主貸' },
     bizbank: { label: '事業用の口座', contra: '普通預金' },
   };
-  const emptyData = () => ({ accounts: [], balances: [], points: [], pointBalances: [], categories: [], plEntries: [], plBudgets: [], recurring: [], bizEntries: [], bizPresets: [], settings: [] });
+  const emptyData = () => ({ accounts: [], balances: [], points: [], pointBalances: [], categories: [], plEntries: [], plBudgets: [], recurring: [], bizEntries: [], bizPresets: [], settings: [], csvMap: [] });
 
   // ===== 状態 =====
   const state = {
@@ -226,6 +226,7 @@
       bizEntries: (d.bizEntries || []).slice(),
       bizPresets: (d.bizPresets || []).slice().sort(bySort),
       settings: d.settings || [],
+      csvMap: d.csvMap || [],
     };
   }
 
@@ -268,6 +269,10 @@
   function balanceOf(month, accountId) {
     const b = state.data.balances.find((x) => x.month === month && x.accountId === accountId);
     return b ? b.amount : null;
+  }
+  function costOf(month, accountId) {
+    const b = state.data.balances.find((x) => x.month === month && x.accountId === accountId);
+    return b && b.cost != null ? b.cost : null;
   }
   function pointOf(month, pointId) {
     return state.data.pointBalances.find((x) => x.month === month && x.pointId === pointId) || null;
@@ -324,12 +329,15 @@
   }
 
   // ----- 事業 -----
+  // 開業費・加盟金は「繰延資産」：毎月の経費には入れず、確定申告のときに経費にする額を決める
+  const DEFERRED = ['開業費', '加盟金（繰延資産）'];
+  const isDeferred = (e) => e.kind === 'expense' && DEFERRED.includes(e.account);
   const bizShare = (e) => (e.kind === 'income' ? e.amount : Math.round((e.amount * (e.ratio ?? 100)) / 100));
   function bizEntriesOf(prefix) { return state.data.bizEntries.filter((e) => e.date.startsWith(prefix)); }
   function bizTotals(list) {
-    let sales = 0, cost = 0;
-    list.forEach((e) => { if (e.kind === 'income') sales += e.amount; else cost += bizShare(e); });
-    return { sales, cost, profit: sales - cost };
+    let sales = 0, cost = 0, deferred = 0;
+    list.forEach((e) => { if (e.kind === 'income') sales += e.amount; else if (isDeferred(e)) deferred += e.amount; else cost += bizShare(e); });
+    return { sales, cost, profit: sales - cost, deferred };
   }
 
   // ===== 画面切り替え =====
@@ -371,7 +379,7 @@
       const d = curV - prevV;
       const cls = d > 0 ? 'up' : d < 0 ? 'down' : 'flat';
       const arrow = d > 0 ? '▲' : d < 0 ? '▼' : '';
-      const p = prevV !== 0 ? `（${pct((d / Math.abs(prevV)) * 100)}）` : '';
+      const p = prevV !== 0 ? `<span class="pct">（${pct((d / Math.abs(prevV)) * 100)}）</span>` : '';
       return `<span class="delta ${cls}">${arrow} ${signedYen(d)}${p}</span>`;
     };
 
@@ -456,6 +464,8 @@
         </details>
       </div>
 
+      ${securitiesCard(m)}
+
       ${estateCard(m, pm)}
 
       ${pointsCard(m)}
@@ -475,6 +485,68 @@
     drawTrend(ms, m);
     drawDonut(cur, rows);
     drawMortgage(ms, m);
+    drawSecurities(ms, m);
+  }
+
+  // 証券の元手（取得額）と評価額
+  function secSummary(m) {
+    let value = 0, cost = 0, n = 0;
+    state.data.accounts.forEach((a) => {
+      if (!SEC_TYPES.includes(a.type)) return;
+      const v = balanceOf(m, a.id), c = costOf(m, a.id);
+      if (v == null || c == null) return;
+      value += v; cost += c; n++;
+    });
+    return { value, cost, gain: value - cost, n };
+  }
+  function securitiesCard(m) {
+    const S = secSummary(m);
+    if (!S.n) return '';
+    const list = state.data.accounts.filter((a) => SEC_TYPES.includes(a.type) && balanceOf(m, a.id) != null && costOf(m, a.id) != null)
+      .map((a) => ({ a, v: balanceOf(m, a.id), c: costOf(m, a.id) })).sort((x, y) => y.v - x.v);
+    const rate = (g, c) => (c ? ` <span class="muted">（${pct((g / c) * 100)}）</span>` : '');
+    const cls = (g) => (g > 0 ? 'up' : g < 0 ? 'down' : 'flat');
+    return `
+      <div class="card">
+        <h2>証券の元手と評価額 <span class="muted">${monthLabel(m)}末・取得額がわかる ${S.n} 口座</span></h2>
+        <div class="grid-2">
+          <div>
+            <div class="stat-row">
+              <div class="stat"><div class="label">元手（取得額）</div><div class="stat-num">${yen(S.cost)}</div></div>
+              <div class="stat"><div class="label">評価額</div><div class="stat-num">${yen(S.value)}</div></div>
+              <div class="stat"><div class="label">含み益</div><div class="stat-num"><span class="delta ${cls(S.gain)}">${signedYen(S.gain)}</span></div></div>
+            </div>
+            <p class="muted" style="margin:6px 0 0">元手に対して ${S.cost ? pct((S.gain / S.cost) * 100) : '—'}</p>
+          </div>
+          <div>
+            <div class="chart-box" style="height:180px"><canvas id="chart-sec" role="img" aria-label="元手と評価額の推移グラフ"></canvas></div>
+            <div class="legend"><span><span class="swatch" style="background:var(--s2)"></span>評価額</span><span><span class="swatch" style="background:var(--axis)"></span>元手（取得額）</span></div>
+          </div>
+        </div>
+        <details style="margin-top:12px">
+          <summary>銘柄ごとの含み益を見る</summary>
+          <div class="table-scroll"><table style="margin-top:8px">
+            <thead><tr><th>口座・銘柄</th><th class="num">元手</th><th class="num">評価額</th><th class="num">含み益</th></tr></thead>
+            <tbody>${list.map(({ a, v, c }) => `<tr><td>${esc(a.name)}</td><td class="num">${yen(c)}</td><td class="num">${yen(v)}</td><td class="num"><span class="delta ${cls(v - c)}">${signedYen(v - c)}</span>${rate(v - c, c)}</td></tr>`).join('')}</tbody>
+          </table></div>
+        </details>
+      </div>`;
+  }
+  function drawSecurities(ms, selected) {
+    const el = $('#chart-sec');
+    if (!el) return;
+    const list = ms.filter((x) => x <= selected && secSummary(x).n).slice(-24);
+    const sums = list.map(secSummary);
+    const line = (label, data, color, dash) => ({ label, data, borderColor: color, backgroundColor: color, borderWidth: 2, borderDash: dash || [], pointRadius: 3, pointHoverRadius: 5, pointBorderColor: cssVar('--surface'), pointBorderWidth: 2, tension: 0 });
+    state.charts.sec = new Chart(el, {
+      type: 'line',
+      data: { labels: list.map(shortMonth), datasets: [line('評価額', sums.map((t) => t.value), cssVar('--s2')), line('元手', sums.map((t) => t.cost), cssVar('--axis'), [5, 4])] },
+      options: {
+        responsive: true, maintainAspectRatio: false, interaction: { mode: 'index', intersect: false },
+        plugins: { legend: { display: false }, tooltip: { callbacks: { title: (i) => monthLabel(list[i[0].dataIndex]) + '末', label: (c) => ` ${c.dataset.label}: ${yen(c.parsed.y)}` } } },
+        scales: { x: { grid: { display: false }, border: { color: cssVar('--axis') } }, y: { grid: { color: cssVar('--grid') }, border: { display: false }, ticks: { callback: (v) => manYen(v) } } },
+      },
+    });
   }
 
   function heroLabel(cur) {
@@ -657,6 +729,271 @@
     });
   }
 
+  // ===== 証券会社の CSV 取り込み =====
+  // CSV を表（行×列）に分ける
+  function parseCsv(text) {
+    const rows = [];
+    let row = [], cur = '', q = false;
+    for (let i = 0; i < text.length; i++) {
+      const c = text[i];
+      if (q) {
+        if (c === '"' && text[i + 1] === '"') { cur += '"'; i++; }
+        else if (c === '"') q = false;
+        else cur += c;
+      } else if (c === '"') q = true;
+      else if (c === ',') { row.push(cur); cur = ''; }
+      else if (c === '\n' || c === '\r') {
+        if (c === '\r' && text[i + 1] === '\n') i++;
+        row.push(cur); rows.push(row); row = []; cur = '';
+      } else cur += c;
+    }
+    if (cur !== '' || row.length) { row.push(cur); rows.push(row); }
+    return rows.map((r) => r.map((x) => x.trim()));
+  }
+  const csvNum = (s) => {
+    const t = String(s ?? '').replace(/[,\s円口株]/g, '').replace(/^\+/, '');
+    if (t === '' || t === '-') return null;
+    const n = Number(t);
+    return Number.isFinite(n) ? n : null;
+  };
+  // 口座の種類（特定／NISA成長／NISAつみたて／旧つみたてNISA）
+  function kindOf(text) {
+    const t = String(text || '').normalize('NFKC');
+    if (/つみたて投資枠/.test(t)) return 'tsumitate';
+    if (/成長投資枠/.test(t)) return 'growth';
+    if (/つみたてNISA|旧NISA|一般NISA/.test(t)) return 'oldnisa';
+    if (/NISA/.test(t)) return 'nisa';
+    if (/特定|一般/.test(t)) return 'tokutei';
+    return '';
+  }
+  const KIND_LABEL = { tsumitate: 'NISAつみたて投資枠', growth: 'NISA成長投資枠', oldnisa: 'つみたてNISA（旧）', nisa: 'NISA', tokutei: '特定・一般', '': '' };
+
+  // 楽天証券「資産合計」CSV
+  function parseRakuten(rows) {
+    const out = [];
+    const sum = rows.find((r) => r[0] === '預り金');
+    if (sum && csvNum(sum[1])) out.push({ broker: '楽天証券', group: '預り金', code: '', name: '預り金', account: '-', kind: '', value: csvNum(sum[1]), cost: csvNum(sum[1]), quantity: null });
+    const hi = rows.findIndex((r) => r[0] === '種別' && r.includes('時価評価額[円]'));
+    if (hi < 0) return out;
+    const h = rows[hi];
+    const col = (n) => h.indexOf(n);
+    const cValue = col('時価評価額[円]'), cGain = col('評価損益[円]'), cQty = col('保有数量');
+    for (let i = hi + 1; i < rows.length; i++) {
+      const r = rows[i];
+      if (!r[0] || r.length < h.length - 2) break;
+      const value = csvNum(r[cValue]);
+      if (value == null) continue;
+      const gain = csvNum(r[cGain]);
+      out.push({
+        broker: '楽天証券', group: r[0], code: r[1] === '-' ? '' : r[1], name: r[2], account: r[3], kind: kindOf(r[3]),
+        value, cost: gain == null ? value : value - gain, quantity: csvNum(r[cQty]),
+      });
+    }
+    return out;
+  }
+
+  // SBI証券「保有証券一覧」CSV（区分ごとに表が分かれている）
+  function parseSbi(rows) {
+    const out = [];
+    let section = '';
+    for (let i = 0; i < rows.length; i++) {
+      const r = rows[i];
+      if (r.length === 1 && r[0] && !/合計/.test(r[0]) && r[0] !== '保有証券一覧') { section = r[0]; continue; }
+      const cCost = r.indexOf('取得金額'), cValue = r.indexOf('評価額');
+      if (cCost < 0 || cValue < 0) continue;
+      const cName = r.findIndex((x) => /銘柄名|ファンド名/.test(x));
+      const cCode = r.indexOf('銘柄コード');
+      const cQty = r.findIndex((x) => /保有株数|保有口数|保有数/.test(x));
+      for (i = i + 1; i < rows.length; i++) {
+        const d = rows[i];
+        if (!d[0] && d.length <= 1) break;
+        const value = csvNum(d[cValue]);
+        if (value == null) continue;
+        out.push({
+          broker: 'SBI証券', group: section.replace(/（.*$/, ''), code: cCode >= 0 ? d[cCode] : '', name: (d[cName] || '').normalize('NFKC'),
+          account: (section.match(/（(.*)）/) || [, section])[1], kind: kindOf(section) || 'tokutei',
+          value, cost: csvNum(d[cCost]), quantity: cQty >= 0 ? csvNum(d[cQty]) : null,
+        });
+      }
+    }
+    return out;
+  }
+
+  async function readBrokerFile(file) {
+    const buf = await file.arrayBuffer();
+    let text = new TextDecoder('utf-8', { fatal: false }).decode(buf);
+    if (!/保有|資産合計/.test(text)) text = new TextDecoder('shift_jis').decode(buf);
+    const rows = parseCsv(text);
+    if (rows.some((r) => /保有商品詳細/.test(r[0] || ''))) return parseRakuten(rows);
+    if (rows.some((r) => r[0] === '保有証券一覧')) return parseSbi(rows);
+    throw new Error(`「${file.name}」は、楽天証券・SBI証券の保有一覧の CSV として読めませんでした。`);
+  }
+
+  const csvKey = (r) => `${r.broker}|${r.code || r.name}|${r.account}`;
+  const normName = (s) => String(s || '').normalize('NFKC').replace(/[（(][^）)]*[）)]/g, '').replace(/[\s・･\-－ー_/.,、。&＆％%]/g, '').replace(/インデックス/g, 'INDEX').toUpperCase();
+  const bigrams = (s) => { const out = new Set(); for (let i = 0; i < s.length - 1; i++) out.add(s.slice(i, i + 2)); return out; };
+  const SEC_TYPES = ['securities', 'nisa', 'ideco'];
+
+  // CSV の1行に合いそうな口座を探す（初回だけ。保存した対応があればそれを使う）
+  function guessAccount(r) {
+    const saved = state.data.csvMap.find((m) => m.key === csvKey(r));
+    if (saved) return saved.accountId && state.data.accounts.some((a) => a.id === saved.accountId) ? saved.accountId : (saved.accountId === '' ? '' : null);
+    // 円の預り金は新しい口座に、外貨預り金は同じ名前の口座に
+    if (r.name === '預り金') return null;
+    if (r.group === '外貨預り金') { const a = state.data.accounts.find((x) => normName(x.name).includes('外貨預り金')); return a ? a.id : null; }
+    const target = normName(r.name.replace(/[（）()]/g, ' ')), tb = bigrams(target);
+    // 銘柄名のかっこ内の愛称（オルカン、楽天・VTI など）
+    const aliases = [...r.name.normalize('NFKC').matchAll(/[（(]([^）)]+)[）)]/g)].map((x) => normName(x[1])).filter((x) => x.length >= 2);
+    const ticker = String(r.code || '').toUpperCase();
+    const preferred = r.group === '金・プラチナ' ? ['other'] : SEC_TYPES;
+    let best = null;
+    state.data.accounts.forEach((a) => {
+      const ak = a.type === 'securities' ? 'tokutei' : kindOf(a.name);
+      const compatible = !r.kind || !ak || ak === r.kind || (ak === 'nisa' && ['growth', 'tsumitate', 'nisa'].includes(r.kind)) || (r.kind === 'nisa' && ['growth', 'tsumitate'].includes(ak));
+      if (!compatible) return;
+      const core = normName(a.name);
+      if (!core) return;
+      let score = 0;
+      if (ticker && core === ticker) score = 1;
+      else if (core.length <= 2 || target.length <= 2) score = target.includes(core) || core.includes(target) ? 0.9 : 0;
+      else { const cb = bigrams(core); let hit = 0; cb.forEach((g) => { if (tb.has(g)) hit++; }); score = hit / cb.size; }
+      if (aliases.some((al) => core.includes(al))) score += 0.3;
+      if (preferred.includes(a.type)) score += 0.1;
+      if (score >= 0.55 && (!best || score > best.score || (score === best.score && core.length > best.len))) best = { id: a.id, score, len: core.length };
+    });
+    if (best) return best.id;
+    // 証券会社ごとにまとめた口座（例：SBI 証券（特定口座））
+    const lump = state.data.accounts.find((a) => {
+      const core = normName(a.name).replace(/SBI|楽天|証券|口座/g, '');
+      const ak = a.type === 'securities' ? 'tokutei' : kindOf(a.name);
+      return !core && normName(a.name).includes(normName(r.broker).replace(/証券/, '')) && (!r.kind || ak === r.kind);
+    });
+    return lump ? lump.id : null;
+  }
+
+  function renderCsvImport(root) {
+    const st = state.csv || (state.csv = { rows: [], month: state.inputMonth, choice: {}, newNames: {} });
+    root.innerHTML = `
+      <div class="toolbar">
+        <button type="button" class="btn small" id="csv-back">← 項目の選択に戻る</button>
+      </div>
+      <div class="card">
+        <h2>📄 証券会社の CSV を取り込む</h2>
+        <p class="muted" style="margin-top:0">楽天証券の「資産合計（保有商品一覧）」と、SBI証券の「保有証券一覧」の CSV に対応しています。2つ同時に選べます。</p>
+        <div class="form-grid" style="max-width:520px">
+          <label>どの月末の残高として保存するか<input type="month" id="csv-month" value="${st.month}"></label>
+          <label>CSV ファイル<input type="file" id="csv-file" accept=".csv,text/csv" multiple></label>
+        </div>
+      </div>
+      <div id="csv-result"></div>
+      ${saveStatusHtml()}
+    `;
+    $('#csv-back').addEventListener('click', () => { state.inputCat = null; state.csv = null; renderInput(); });
+    $('#csv-month').addEventListener('change', (e) => { if (/^\d{4}-\d{2}$/.test(e.target.value)) { st.month = e.target.value; drawCsvResult(); } });
+    $('#csv-file').addEventListener('change', async (e) => {
+      const files = [...e.target.files];
+      if (!files.length) return;
+      try {
+        const lists = await Promise.all(files.map(readBrokerFile));
+        st.rows = lists.flat();
+        st.choice = {}; st.newNames = {};
+        st.rows.forEach((r, i) => {
+          const g = guessAccount(r);
+          st.choice[i] = g == null ? 'new' : g === '' ? 'skip' : g;
+          st.newNames[i] = r.name === '預り金' ? `${r.broker} 預り金` : `${r.name}（${r.account && r.account !== '-' ? r.account : r.broker}）`;
+        });
+        drawCsvResult();
+      } catch (err) { toast(err.message || String(err), true); }
+    });
+    drawCsvResult();
+  }
+
+  function drawCsvResult() {
+    const st = state.csv, box = $('#csv-result');
+    if (!box) return;
+    if (!st.rows.length) { box.innerHTML = ''; return; }
+    const accOptions = (sel) => state.data.accounts.filter((a) => a.type !== 'loan' && a.type !== 'mortgage' && a.type !== 'realestate')
+      .map((a) => `<option value="${a.id}" ${sel === a.id ? 'selected' : ''}>${esc(a.name)}</option>`).join('');
+    const totals = { value: 0, cost: 0 };
+    st.rows.forEach((r, i) => { if (st.choice[i] !== 'skip') { totals.value += r.value; totals.cost += r.cost ?? r.value; } });
+    const unknown = st.rows.filter((r, i) => st.choice[i] === 'new').length;
+    box.innerHTML = `
+      <div class="card">
+        <h2>読み取った内容（${st.rows.length} 件）</h2>
+        <p class="muted" style="margin-top:0">「入れる口座」で、どの口座に入れるかを確認してください。同じ口座を選んだ行は合計されます。次回からは、ここで選んだ対応が自動で使われます。</p>
+        <div class="table-scroll"><table class="csv-table">
+          <thead><tr><th>銘柄</th><th class="num">評価額</th><th class="num">取得額</th><th class="num">含み益</th><th>入れる口座</th></tr></thead>
+          <tbody>${st.rows.map((r, i) => {
+            const g = r.value - (r.cost ?? r.value);
+            return `<tr>
+              <td><strong>${esc(r.name)}</strong><br><span class="muted">${esc(r.broker)}・${esc(r.account === '-' ? r.group : r.account)}${r.code ? '・' + esc(r.code) : ''}</span></td>
+              <td class="num" data-label="評価額">${yen(r.value)}</td>
+              <td class="num" data-label="取得額">${r.cost == null ? '—' : yen(r.cost)}</td>
+              <td class="num" data-label="含み益"><span class="delta ${g > 0 ? 'up' : g < 0 ? 'down' : 'flat'}">${signedYen(g)}</span></td>
+              <td class="csv-pick">
+                <select data-choice="${i}">
+                  <option value="new" ${st.choice[i] === 'new' ? 'selected' : ''}>＋ 新しい口座を作る</option>
+                  <option value="skip" ${st.choice[i] === 'skip' ? 'selected' : ''}>（取り込まない）</option>
+                  ${accOptions(st.choice[i])}
+                </select>
+                ${st.choice[i] === 'new' ? `<input type="text" data-newname="${i}" value="${esc(st.newNames[i])}" style="margin-top:4px" aria-label="新しい口座の名前">` : ''}
+              </td>
+            </tr>`;
+          }).join('')}</tbody>
+          <tfoot><tr><td>合計（取り込む分）</td><td class="num" data-label="評価額">${yen(totals.value)}</td><td class="num" data-label="取得額">${yen(totals.cost)}</td><td class="num" data-label="含み益">${signedYen(totals.value - totals.cost)}</td><td class="csv-pick"></td></tr></tfoot>
+        </table></div>
+        <div class="form-actions">
+          <button type="button" class="btn primary" id="csv-save">${monthLabel(st.month)}末の残高として保存${unknown ? `（新しい口座 ${unknown} 件を作成）` : ''}</button>
+        </div>
+      </div>`;
+    box.querySelectorAll('[data-choice]').forEach((s) => s.addEventListener('change', () => { st.choice[s.dataset.choice] = s.value; drawCsvResult(); }));
+    box.querySelectorAll('[data-newname]').forEach((t) => t.addEventListener('input', () => { st.newNames[t.dataset.newname] = t.value; }));
+    $('#csv-save').addEventListener('click', saveCsvImport);
+  }
+
+  async function saveCsvImport() {
+    const st = state.csv;
+    const m = st.month;
+    // 1) 新しい口座を作る
+    const newAccounts = [];
+    let sort = nextSort(state.data.accounts);
+    st.rows.forEach((r, i) => {
+      if (st.choice[i] !== 'new') return;
+      const name = String(st.newNames[i] || r.name).trim();
+      const existing = newAccounts.find((a) => a.name === name);
+      if (existing) { st.choice[i] = existing.id; return; }
+      const type = r.group === '金・プラチナ' ? 'other' : ['growth', 'tsumitate', 'oldnisa', 'nisa'].includes(r.kind) ? 'nisa' : 'securities';
+      const a = { id: newId(), name, type, institution: r.broker, sortOrder: sort++, active: true, note: 'CSVから追加' };
+      newAccounts.push(a);
+      st.choice[i] = a.id;
+    });
+    if (newAccounts.length) {
+      const ok = await run('saveAccounts', { accounts: newAccounts }, '口座を作成中…');
+      if (!ok) return;
+    }
+    // 2) 口座ごとに合計して保存
+    const byAcc = {};
+    st.rows.forEach((r, i) => {
+      const id = st.choice[i];
+      if (id === 'skip') return;
+      const t = byAcc[id] || (byAcc[id] = { accountId: id, amount: 0, cost: 0, quantity: 0, n: 0 });
+      t.amount += r.value; t.cost += r.cost ?? r.value; t.quantity += r.quantity || 0; t.n++;
+    });
+    const balances = Object.values(byAcc).map((t) => ({ accountId: t.accountId, amount: Math.round(t.amount), cost: Math.round(t.cost), quantity: t.n === 1 && t.quantity ? t.quantity : null }));
+    saveEntries(m, { balances });
+    // 3) 対応を覚える
+    SaveQueue.push('saveCsvMap', { items: st.rows.map((r, i) => ({ key: csvKey(r), accountId: st.choice[i] === 'skip' ? '' : st.choice[i] })) });
+    st.rows.forEach((r, i) => {
+      const key = csvKey(r);
+      state.data.csvMap = state.data.csvMap.filter((x) => x.key !== key).concat([{ key, accountId: st.choice[i] === 'skip' ? '' : st.choice[i] }]);
+    });
+    toast(`${balances.length} 口座の${monthLabel(m)}末の残高を保存しました`);
+    state.csv = null;
+    state.inputMonth = m;
+    state.inputCat = 'invest';
+    renderInput();
+  }
+
   // ===== 月末入力（大項目 → 一覧 → 1件ずつ入力） =====
   const INPUT_CATS = [
     { id: 'deposit', label: '預金・電子マネー', icon: '🏦', types: ['bank', 'cash', 'emoney'] },
@@ -700,6 +1037,7 @@
   function renderInput() {
     const root = $('#view-input');
     if (!state.inputMonth) state.inputMonth = thisMonth();
+    if (state.inputCat === '__csv') { renderCsvImport(root); return; }
     const cat = INPUT_CATS.find((c) => c.id === state.inputCat);
     if (cat) renderInputList(root, cat); else renderInputCats(root);
   }
@@ -730,6 +1068,7 @@
       <p class="muted" style="margin:0">入力する項目を選んでください。前月の値を見ながら入力できます。</p>
       <h2 class="section-title">資産（${monthLabel(m)}末の残高）</h2>
       <div class="cat-grid">${assetCats.map((c) => catTile(c, m)).join('')}</div>
+      <div><button type="button" class="btn" id="csv-import">📄 証券会社の CSV を取り込む（楽天・SBI）</button></div>
       ${plCats.length ? `<h2 class="section-title">家計の収支（${monthLabel(m)}の合計）</h2>
       <div class="cat-grid">${plCats.map((c) => catTile(c, m)).join('')}</div>` : ''}
       ${saveStatusHtml()}
@@ -740,6 +1079,7 @@
       state.inputMonth = e.target.value; renderInput();
     });
     root.querySelectorAll('[data-cat]').forEach((b) => b.addEventListener('click', () => { state.inputCat = b.dataset.cat; renderInput(); window.scrollTo(0, 0); }));
+    $('#csv-import').addEventListener('click', () => { state.inputCat = '__csv'; state.csv = null; renderInput(); window.scrollTo(0, 0); });
     const del = $('#delete-month');
     if (del) del.addEventListener('click', async () => {
       if (SaveQueue.items.length) { toast('保存中です。少し待ってからもう一度押してください', true); return; }
@@ -779,6 +1119,7 @@
             <span class="item-val">
               ${v == null ? '<span class="badge neutral">未入力</span>' : `<strong>${fmtVal(it, v)}</strong>`}
               ${isAuto(it, m) ? '<span class="muted item-prev">事業から自動</span>' : ''}
+              ${it.kind === 'account' && v != null && costOf(m, it.id) != null ? `<span class="muted item-prev">元手 ${yen(costOf(m, it.id))}（含み益 ${signedYen(v - costOf(m, it.id))}）</span>` : ''}
               ${draft != null ? `<span class="muted item-prev">下書き ${yen(draft)}</span>` : ''}
               <span class="muted item-prev">${p != null ? `前月 ${fmtVal(it, p)}` : ''} ${diff}</span>
               ${rec && rec.expiry ? `<span class="muted item-prev">期限 ${rec.expiry.replace(/-/g, '/')}</span>` : ''}
@@ -803,7 +1144,7 @@
           const r = pointOf(prev, it.id);
           out.pointBalances.push({ pointId: it.id, amount: r.amount, expiry: r.expiry || '', expiryAmount: r.expiryAmount });
         } else if (it.kind === 'pl') out.pl.push({ categoryId: it.id, amount: valueOf(it) });
-        else out.balances.push({ accountId: it.id, amount: valueOf(it) });
+        else out.balances.push({ accountId: it.id, amount: valueOf(it), cost: costOf(prev, it.id) });
       });
       saveEntries(m, out);
       renderInput();
@@ -831,6 +1172,7 @@
     const rec = it.kind === 'point' ? pointOf(m, it.id) : null;
     const prevRec = it.kind === 'point' && prev ? pointOf(prev, it.id) : null;
     const hasNext = idx < items.length - 1;
+    const hasCost = it.kind === 'account' && SEC_TYPES.includes(it.obj.type);
     const initial = v != null ? num(v) : draft != null ? num(draft) : '';
     let label = '残高（円）';
     if (it.kind === 'point') label = `残高（${it.unit}）`;
@@ -849,6 +1191,8 @@
         <label>${label}
           <input type="text" inputmode="numeric" autocomplete="off" class="money big-input" name="amount" value="${initial}" placeholder="${p != null ? num(p) : '0'}">
         </label>
+        ${hasCost ? `<label>取得額（元手・円）<span class="muted">任意。CSV を取り込むと自動で入ります</span>
+          <input type="text" inputmode="numeric" autocomplete="off" class="money" name="cost" value="${costOf(m, it.id) != null ? num(costOf(m, it.id)) : prev && costOf(prev, it.id) != null ? num(costOf(prev, it.id)) : ''}"></label>` : ''}
         ${it.kind === 'point' ? `
           <label>直近の有効期限（任意）<input type="date" name="expiry" value="${rec && rec.expiry ? rec.expiry : prevRec && prevRec.expiry ? prevRec.expiry : ''}"></label>
           <label>その日に失効する数（任意）<input type="text" inputmode="numeric" autocomplete="off" class="money" name="expiryAmount" value="${rec && rec.expiryAmount != null ? num(rec.expiryAmount) : prevRec && prevRec.expiryAmount != null ? num(prevRec.expiryAmount) : ''}"></label>` : ''}
@@ -875,7 +1219,12 @@
         if (Number.isNaN(ea)) { toast('失効する数は数字で入力してください', true); return; }
         saveEntries(m, { pointBalances: [{ pointId: it.id, amount: a, expiry: form.querySelector('[name=expiry]').value || '', expiryAmount: ea }] });
       } else if (isPl) saveEntries(m, { pl: [{ categoryId: it.id, amount: a }] });
-      else saveEntries(m, { balances: [{ accountId: it.id, amount: a }] });
+      else {
+        const c = hasCost ? parseMoney(form.querySelector('[name=cost]').value) : null;
+        if (Number.isNaN(c)) { toast('取得額は数字で入力してください', true); return; }
+        const q = state.data.balances.find((x) => x.month === m && x.accountId === it.id);
+        saveEntries(m, { balances: [{ accountId: it.id, amount: a, cost: c, quantity: q ? q.quantity : null }] });
+      }
       close();
       renderInput();
       if (goNext) openItemEditor(cat, idx + 1);
@@ -894,7 +1243,7 @@
       close();
       renderInput();
     });
-    amountInput.addEventListener('blur', () => { const x = parseMoney(amountInput.value); if (x != null && !Number.isNaN(x)) amountInput.value = num(x); });
+    form.querySelectorAll('input.money').forEach((inp) => inp.addEventListener('blur', () => { const x = parseMoney(inp.value); if (x != null && !Number.isNaN(x)) inp.value = num(x); }));
     dlg.oncancel = null;
     dlg.showModal();
     amountInput.focus();
@@ -906,7 +1255,7 @@
     const now = new Date().toISOString();
     balances.forEach((b) => {
       state.data.balances = state.data.balances.filter((x) => !(x.month === month && x.accountId === b.accountId));
-      if (b.amount != null) state.data.balances.push({ month, accountId: b.accountId, amount: b.amount, updatedAt: now });
+      if (b.amount != null) state.data.balances.push({ month, accountId: b.accountId, amount: b.amount, cost: b.cost ?? null, quantity: b.quantity ?? null, updatedAt: now });
     });
     pointBalances.forEach((pb) => {
       state.data.pointBalances = state.data.pointBalances.filter((x) => !(x.month === month && x.pointId === pb.pointId));
@@ -1199,6 +1548,7 @@
           <div class="stat"><div class="label">利益</div><div class="stat-num ${T.profit < 0 ? 'neg' : ''}">${yen(T.profit)}</div></div>
         </div>
         <p class="muted" style="margin:8px 0 0">利益＝売上 − 経費。青色申告特別控除（65万円）を引く前の金額です。</p>
+        ${T.deferred ? `<div class="notice" style="margin-top:10px">開業費・加盟金（繰延資産）${yen(T.deferred)} は、上の経費に入れていません。今年いくら経費にするかは、確定申告の画面で決めます。</div>` : ''}
       </div>
 
       <div class="grid-2">
@@ -1232,6 +1582,7 @@
             </span>
             <span class="item-val">
               <strong>${e.kind === 'income' ? '' : '−'}${yen(bizShare(e))}</strong>
+              ${isDeferred(e) ? '<span class="muted item-prev">繰延資産</span>' : ''}
               ${e.kind === 'expense' && (e.ratio ?? 100) !== 100 ? `<span class="muted item-prev">${yen(e.amount)} × ${e.ratio}%</span>` : ''}
             </span>
             <span class="item-chevron" aria-hidden="true">›</span>
@@ -1996,6 +2347,11 @@
           this.upsert(db.bizEntries, p.entries);
           this.save(db);
           return new Promise((r) => setTimeout(() => r({ saved: true }), 300));
+        case 'saveCsvMap':
+          db.csvMap = db.csvMap || [];
+          p.items.forEach((x) => { db.csvMap = db.csvMap.filter((y) => y.key !== x.key).concat([x]); });
+          this.save(db);
+          return new Promise((r) => setTimeout(() => r({ saved: true }), 200));
         case 'deleteBizEntries':
           db.bizEntries = db.bizEntries.filter((x) => !p.ids.includes(x.id));
           this.save(db);

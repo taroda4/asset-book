@@ -105,8 +105,10 @@ function handle_(action, payload) {
 // ===== ログイン確認 =====
 function verifyToken_(token) {
   const props = PropertiesService.getScriptProperties();
-  const clientId = props.getProperty('CLIENT_ID');
-  const allowed = props.getProperty('ALLOWED_EMAIL');
+  // 前後の空白や引用符（' "）が入っていても動くように取り除く
+  const clean = function (v) { return String(v || '').trim().replace(/^['"“”‘’]+|['"“”‘’]+$/g, '').trim(); };
+  const clientId = clean(props.getProperty('CLIENT_ID'));
+  const allowed = clean(props.getProperty('ALLOWED_EMAIL'));
   if (!clientId || !allowed) {
     throw appError_('CONFIG', 'サーバーの設定が終わっていません（スクリプト プロパティを確認してください）。');
   }
@@ -125,8 +127,9 @@ function verifyToken_(token) {
   const info = JSON.parse(res.getContentText());
   if (info.aud !== clientId) throw appError_('AUTH', 'ログイン情報が正しくありません。');
   if (String(info.email_verified) !== 'true') throw appError_('AUTH', 'メールアドレスが確認されていないアカウントです。');
-  if (String(info.email || '').toLowerCase() !== String(allowed).trim().toLowerCase()) {
-    throw appError_('FORBIDDEN', 'このアカウントでは利用できません。');
+  const email = String(info.email || '').toLowerCase();
+  if (email !== allowed.toLowerCase()) {
+    throw appError_('FORBIDDEN', 'このアカウント（' + email + '）では利用できません。スクリプト プロパティ ALLOWED_EMAIL と同じアカウントでログインしてください。');
   }
   const ttl = Math.min(600, Number(info.exp) - Math.floor(Date.now() / 1000));
   if (ttl > 0) cache.put(key, '1', ttl);

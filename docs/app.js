@@ -30,7 +30,7 @@
     { id: 'cash', label: '現金・電子マネー', color: '--s5' },
     { id: 'points', label: 'ポイント・マイル', color: '--s6' },
     { id: 'realestate', label: '不動産', color: '--s7' },
-    { id: 'other', label: 'その他（保険・金・FX・暗号資産など）', color: '--s8' },
+    { id: 'other', label: 'その他', color: '--s8' },
   ];
   const POINT_KINDS = { point: 'ポイント', mile: 'マイル' };
 
@@ -316,6 +316,7 @@
               </tbody>
             </table>
           </div>
+          ${rows.some((g) => g.id === 'other') ? '<p class="muted" style="margin:8px 0 0">その他：保険・金・FX・暗号資産など</p>' : ''}
         </div>
       </div>
 
@@ -436,7 +437,7 @@
           borderColor: color, backgroundColor: color, borderWidth: 2,
           pointRadius: list.length > 24 ? 0 : 3, pointHoverRadius: 5,
           pointBackgroundColor: color, pointBorderColor: cssVar('--surface'), pointBorderWidth: 2,
-          tension: 0.25,
+          tension: 0, // 実際の値をそのまま線でつなぐ（はみ出し防止）
         }],
       },
       options: {

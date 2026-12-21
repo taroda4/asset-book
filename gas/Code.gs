@@ -20,7 +20,7 @@ const SHEETS = {
 const NUMBER_FIELDS = ['amount', 'sortOrder', 'rate', 'expiryAmount'];
 const BOOLEAN_FIELDS = ['active', 'includeInTotal'];
 
-const ACCOUNT_TYPES = ['bank', 'securities', 'nisa', 'ideco', 'cash', 'emoney', 'crypto', 'insurance', 'realestate', 'other', 'loan'];
+const ACCOUNT_TYPES = ['bank', 'securities', 'nisa', 'ideco', 'cash', 'emoney', 'crypto', 'insurance', 'realestate', 'other', 'mortgage', 'loan'];
 
 // 暗証番号ロックの設定
 const PIN_IDLE_SEC = 600;   // 10分間操作がなければロック
@@ -215,6 +215,10 @@ function handle_(action, payload) {
       return withLock_(function () { upsert_('points', payload.points, sanitizePoint_); });
     case 'saveMonth':
       return withLock_(function () { saveMonth_(payload); });
+    case 'upsertMonth':
+      // 入力した項目だけを保存する（1件ずつの自動保存用。返事は小さく）
+      withLock_(function () { upsertMonth_(payload); }, true);
+      return { saved: true };
     case 'deleteMonth':
       return withLock_(function () { deleteMonth_(payload.month); });
     case 'deleteAccount':
@@ -334,6 +338,35 @@ function saveMonth_(payload) {
   writeTable_('pointBalances', pbs);
 }
 
+// 指定した項目の残高だけを書き換える（amount が空なら、その月の値を消す）
+function upsertMonth_(payload) {
+  const month = checkMonth_(payload.month);
+  const now = new Date().toISOString();
+  const bl = payload.balances || [];
+  if (bl.length) {
+    const ids = bl.map(function (b) { return String(b.accountId || ''); });
+    const rows = readTable_('balances').filter(function (r) { return !(r.month === month && ids.indexOf(r.accountId) >= 0); });
+    bl.forEach(function (b) {
+      const amount = toNumber_(b.amount);
+      if (amount === null || !b.accountId) return;
+      rows.push({ month: month, accountId: String(b.accountId), amount: amount, updatedAt: now });
+    });
+    writeTable_('balances', rows);
+  }
+  const pl = payload.pointBalances || [];
+  if (pl.length) {
+    const pids = pl.map(function (p) { return String(p.pointId || ''); });
+    const rows = readTable_('pointBalances').filter(function (r) { return !(r.month === month && pids.indexOf(r.pointId) >= 0); });
+    pl.forEach(function (p) {
+      const amount = toNumber_(p.amount);
+      if (amount === null || !p.pointId) return;
+      const expiry = /^\d{4}-\d{2}-\d{2}$/.test(String(p.expiry || '')) ? String(p.expiry) : '';
+      rows.push({ month: month, pointId: String(p.pointId), amount: amount, expiry: expiry, expiryAmount: toNumber_(p.expiryAmount), updatedAt: now });
+    });
+    writeTable_('pointBalances', rows);
+  }
+}
+
 // 口座（またはポイント）と、その残高の記録をまとめて削除する
 function deleteItem_(sheet, balanceSheet, key, id) {
   id = String(id || '');
@@ -397,7 +430,7 @@ function writeTable_(name, rows) {
 }
 
 // ===== 小さな道具 =====
-function withLock_(fn) {
+function withLock_(fn, noResult) {
   const lock = LockService.getScriptLock();
   lock.waitLock(20000);
   try {
@@ -405,7 +438,7 @@ function withLock_(fn) {
   } finally {
     lock.releaseLock();
   }
-  return getAll_();
+  return noResult ? null : getAll_();
 }
 
 function checkMonth_(m) {

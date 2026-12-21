@@ -17,7 +17,8 @@
     { id: 'insurance', label: '保険（貯蓄型）', group: 'other' },
     { id: 'realestate', label: '不動産', group: 'realestate' },
     { id: 'other', label: 'その他の資産（金・FXなど）', group: 'other' },
-    { id: 'loan', label: '負債（ローン・未払い）', group: 'loan' },
+    { id: 'mortgage', label: '住宅ローン', group: 'mortgage' },
+    { id: 'loan', label: 'その他のローン・未払い', group: 'loan' },
   ];
   const TYPE = Object.fromEntries(ACCOUNT_TYPES.map((t) => [t.id, t]));
 
@@ -39,6 +40,7 @@
     data: { accounts: [], balances: [], points: [], pointBalances: [] },
     homeMonth: null,
     trendRange: '12',
+    view: localStorage.getItem('assetbook_view') === 'all' ? 'all' : 'fin', // fin=金融資産 / all=すべて
     inputMonth: null,
     charts: {},
   };
@@ -196,9 +198,9 @@
     state.data.pointBalances.forEach((p) => set.add(p.month));
     return [...set].sort();
   }
-  function summary(month) {
+  function summary(month, view = state.view) {
     const groups = Object.fromEntries(GROUPS.map((g) => [g.id, 0]));
-    let debt = 0;
+    let debt = 0, estate = 0, mortgage = 0;
     const accountMap = Object.fromEntries(state.data.accounts.map((a) => [a.id, a]));
     const pointMap = Object.fromEntries(state.data.points.map((p) => [p.id, p]));
     state.data.balances.forEach((b) => {
@@ -206,7 +208,10 @@
       const a = accountMap[b.accountId];
       if (!a) return;
       const g = TYPE[a.type] ? TYPE[a.type].group : 'other';
-      if (g === 'loan') debt += b.amount; else groups[g] += b.amount;
+      if (g === 'loan') debt += b.amount;
+      else if (g === 'mortgage') mortgage += b.amount;
+      else if (g === 'realestate') estate += b.amount;
+      else groups[g] += b.amount;
     });
     state.data.pointBalances.forEach((p) => {
       if (p.month !== month || p.amount == null) return;
@@ -214,8 +219,9 @@
       if (!pt || !pt.includeInTotal) return;
       groups.points += p.amount * (pt.rate ?? 1);
     });
+    if (view === 'all') { groups.realestate = estate; debt += mortgage; }
     const assets = Object.values(groups).reduce((s, v) => s + v, 0);
-    return { groups, assets, debt, net: assets - debt };
+    return { groups, assets, debt, net: assets - debt, estate, mortgage };
   }
   function prevMonthOf(month) {
     const ms = months().filter((m) => m < month);
@@ -236,7 +242,7 @@
     document.querySelectorAll('.view').forEach((v) => { v.hidden = v.id !== 'view-' + valid; });
     document.querySelectorAll('#tabs a').forEach((a) => a.classList.toggle('active', a.dataset.view === valid));
     if (valid === 'home') renderHome();
-    if (valid === 'input') renderInput();
+    if (valid === 'input') { state.inputCat = null; renderInput(); }
     if (valid === 'settings') renderSettings();
     window.scrollTo(0, 0);
   }
@@ -275,6 +281,10 @@
     root.innerHTML = `
       <div class="toolbar">
         <h1>${monthLabel(m)}末の資産</h1>
+        <span class="seg" id="view-switch" role="group" aria-label="表示の切り替え">
+          <button type="button" data-v="fin" class="${state.view === 'fin' ? 'active' : ''}">金融資産</button>
+          <button type="button" data-v="all" class="${state.view === 'all' ? 'active' : ''}">すべて（不動産込み）</button>
+        </span>
         <label class="muted">表示する月
           <select id="home-month" style="width:auto;margin-left:6px">
             ${ms.slice().reverse().map((x) => `<option value="${x}" ${x === m ? 'selected' : ''}>${monthLabel(x)}</option>`).join('')}
@@ -283,15 +293,16 @@
       </div>
 
       <div class="card hero">
-        <div class="label">${cur.debt ? '純資産（資産 − 負債）' : '総資産'}</div>
+        <div class="label">${heroLabel(cur)}</div>
         <div class="hero-num">${yen(cur.net)}</div>
         <div>${deltaHtml(cur.net, prev ? prev.net : null)} <span class="muted">${pm ? monthLabel(pm) + '末と比べて' : '比べる前の月のデータがありません'}</span></div>
-        ${cur.debt ? `<div class="sub">資産 ${yen(cur.assets)} ／ 負債 ${yen(cur.debt)}</div>` : ''}
+        ${cur.debt ? `<div class="sub">資産 ${yen(cur.assets)} ／ ${state.view === 'fin' ? 'ローン' : '負債'} ${yen(cur.debt)}</div>` : ''}
+        ${state.view === 'fin' && (cur.estate || cur.mortgage) ? '<div class="sub">不動産と住宅ローンは含めていません（下の「不動産・住宅ローン」を参照）</div>' : ''}
       </div>
 
       <div class="grid-2">
         <div class="card">
-          <h2>総資産の推移
+          <h2>${state.view === 'fin' ? '金融資産の推移' : '純資産の推移'}
             <span class="seg" id="trend-range">
               <button type="button" data-v="12" class="${state.trendRange === '12' ? 'active' : ''}">1年</button>
               <button type="button" data-v="all" class="${state.trendRange === 'all' ? 'active' : ''}">全期間</button>
@@ -333,12 +344,12 @@
               </tr>`).join('')}
             ${cur.debt || (prev && prev.debt) ? `
               <tr>
-                <td><span class="swatch" style="background:var(--axis)"></span>負債</td>
+                <td><span class="swatch" style="background:var(--axis)"></span>${state.view === 'fin' ? 'ローン（住宅ローン以外）' : '負債'}</td>
                 <td class="num">−${yen(cur.debt)}</td>
                 <td class="num">${prev ? deltaHtml(-cur.debt, -prev.debt) : '—'}</td>
               </tr>` : ''}
           </tbody>
-          <tfoot><tr><td>${cur.debt ? '純資産' : '合計'}</td><td class="num">${yen(cur.net)}</td><td class="num">${deltaHtml(cur.net, prev ? prev.net : null)}</td></tr></tfoot>
+          <tfoot><tr><td>${state.view === 'fin' ? '金融資産' : cur.debt ? '純資産' : '合計'}</td><td class="num">${yen(cur.net)}</td><td class="num">${deltaHtml(cur.net, prev ? prev.net : null)}</td></tr></tfoot>
         </table>
         <details style="margin-top:12px">
           <summary>口座ごとの内訳を見る</summary>
@@ -346,26 +357,72 @@
         </details>
       </div>
 
+      ${estateCard(m, pm)}
+
       ${pointsCard(m)}
     `;
 
     $('#home-month').addEventListener('change', (e) => { state.homeMonth = e.target.value; renderHome(); });
+    $('#view-switch').addEventListener('click', (e) => {
+      const b = e.target.closest('button'); if (!b) return;
+      state.view = b.dataset.v;
+      localStorage.setItem('assetbook_view', state.view);
+      renderHome();
+    });
     $('#trend-range').addEventListener('click', (e) => {
       const b = e.target.closest('button'); if (!b) return;
       state.trendRange = b.dataset.v; renderHome();
     });
     drawTrend(ms, m);
     drawDonut(cur, rows);
+    drawMortgage(ms, m);
+  }
+
+  function heroLabel(cur) {
+    if (state.view === 'fin') return cur.debt ? '金融資産（ローン差し引き後）' : '金融資産';
+    return cur.debt ? '純資産（資産 − 負債）' : '総資産';
+  }
+
+  // 不動産・住宅ローンのカード（どちらの表示でも出す）
+  function estateCard(m, pm) {
+    const cur = summary(m, 'all'), prev = pm ? summary(pm, 'all') : null;
+    const has = (x) => x && (x.estate || x.mortgage);
+    if (!has(cur) && !has(prev)) return '';
+    const d = (a, b, sign = 1) => {
+      if (b == null) return '—';
+      const v = (a - b) * sign;
+      return `<span class="delta ${v > 0 ? 'up' : v < 0 ? 'down' : 'flat'}">${signedYen(v)}</span>`;
+    };
+    return `
+      <div class="card">
+        <h2>不動産・住宅ローン <span class="muted">${monthLabel(m)}末</span></h2>
+        <div class="grid-2">
+          <table>
+            <thead><tr><th>項目</th><th class="num">金額</th><th class="num">前月比</th></tr></thead>
+            <tbody>
+              <tr><td>不動産の評価額</td><td class="num">${yen(cur.estate)}</td><td class="num">${d(cur.estate, prev && prev.estate)}</td></tr>
+              <tr><td>住宅ローン残高</td><td class="num">−${yen(cur.mortgage)}</td><td class="num">${d(cur.mortgage, prev && prev.mortgage, -1)}</td></tr>
+            </tbody>
+            <tfoot><tr><td>差額（持ち分）</td><td class="num">${yen(cur.estate - cur.mortgage)}</td><td class="num">${d(cur.estate - cur.mortgage, prev ? prev.estate - prev.mortgage : null)}</td></tr></tfoot>
+          </table>
+          <div>
+            <div class="muted" style="margin-bottom:4px">住宅ローン残高の推移</div>
+            <div class="chart-box" style="height:180px"><canvas id="chart-mortgage" aria-label="住宅ローン残高の推移グラフ" role="img"></canvas></div>
+          </div>
+        </div>
+      </div>`;
   }
 
   function accountDetailTable(m, pm) {
-    const list = state.data.accounts.filter((a) => balanceOf(m, a.id) != null || (pm && balanceOf(pm, a.id) != null));
+    const list = state.data.accounts
+      .filter((a) => state.view === 'all' || !['realestate', 'mortgage'].includes(a.type))
+      .filter((a) => balanceOf(m, a.id) != null || (pm && balanceOf(pm, a.id) != null));
     if (!list.length) return '<p class="muted">この月の口座データはありません。</p>';
     return `<table style="margin-top:8px">
       <thead><tr><th>口座</th><th class="num">残高</th><th class="num">増減</th></tr></thead>
       <tbody>${list.map((a) => {
         const v = balanceOf(m, a.id); const p = pm ? balanceOf(pm, a.id) : null;
-        const sign = a.type === 'loan' ? -1 : 1;
+        const sign = a.type === 'loan' || a.type === 'mortgage' ? -1 : 1;
         const d = v != null && p != null ? (v - p) * sign : null;
         return `<tr>
           <td>${esc(a.name)}<br><span class="muted">${esc(TYPE[a.type] ? TYPE[a.type].label : a.type)}</span></td>
@@ -427,13 +484,14 @@
     let list = ms.filter((x) => x <= selected);
     if (state.trendRange === '12') list = list.slice(-12);
     const values = list.map((x) => summary(x).net);
+    const seriesName = state.view === 'fin' ? '金融資産' : '純資産';
     const color = cssVar('--s1');
     state.charts.trend = new Chart($('#chart-trend'), {
       type: 'line',
       data: {
         labels: list.map((x) => { const [y, mo] = x.split('-'); return `${y.slice(2)}/${Number(mo)}`; }),
         datasets: [{
-          label: '総資産', data: values,
+          label: seriesName, data: values,
           borderColor: color, backgroundColor: color, borderWidth: 2,
           pointRadius: list.length > 24 ? 0 : 3, pointHoverRadius: 5,
           pointBackgroundColor: color, pointBorderColor: cssVar('--surface'), pointBorderWidth: 2,
@@ -447,6 +505,29 @@
           legend: { display: false },
           tooltip: { callbacks: { title: (items) => monthLabel(list[items[0].dataIndex]) + '末', label: (ctx) => ' ' + yen(ctx.parsed.y) } },
         },
+        scales: {
+          x: { grid: { display: false }, border: { color: cssVar('--axis') } },
+          y: { grid: { color: cssVar('--grid') }, border: { display: false }, ticks: { callback: (v) => manYen(v) } },
+        },
+      },
+    });
+  }
+  function drawMortgage(ms, selected) {
+    const el = $('#chart-mortgage');
+    if (!el) return;
+    const list = ms.filter((x) => x <= selected).slice(-24);
+    const values = list.map((x) => summary(x, 'all').mortgage);
+    const color = cssVar('--s7');
+    state.charts.mortgage = new Chart(el, {
+      type: 'line',
+      data: {
+        labels: list.map((x) => { const [y, mo] = x.split('-'); return `${y.slice(2)}/${Number(mo)}`; }),
+        datasets: [{ label: '住宅ローン残高', data: values, borderColor: color, backgroundColor: color, borderWidth: 2, pointRadius: 3, pointHoverRadius: 5, pointBorderColor: cssVar('--surface'), pointBorderWidth: 2, tension: 0 }],
+      },
+      options: {
+        responsive: true, maintainAspectRatio: false,
+        interaction: { mode: 'index', intersect: false },
+        plugins: { legend: { display: false }, tooltip: { callbacks: { title: (items) => monthLabel(list[items[0].dataIndex]) + '末', label: (ctx) => ' ' + yen(ctx.parsed.y) } } },
         scales: {
           x: { grid: { display: false }, border: { color: cssVar('--axis') } },
           y: { grid: { color: cssVar('--grid') }, border: { display: false }, ticks: { callback: (v) => manYen(v) } },
@@ -477,147 +558,266 @@
     });
   }
 
-  // ===== 月末入力 =====
+  // ===== 月末入力（大項目 → 一覧 → 1件ずつ入力） =====
+  const INPUT_CATS = [
+    { id: 'deposit', label: '預金・電子マネー', icon: '🏦', types: ['bank', 'cash', 'emoney'] },
+    { id: 'invest', label: '証券・NISA・iDeCo', icon: '📈', types: ['securities', 'nisa', 'ideco'] },
+    { id: 'points', label: 'ポイント・マイル', icon: '🎁', points: true },
+    { id: 'other', label: '保険・金・FXなど', icon: '📦', types: ['insurance', 'crypto', 'other'] },
+    { id: 'estate', label: '不動産・ローン', icon: '🏠', types: ['realestate', 'mortgage', 'loan'] },
+  ];
+
+  // 大項目に入る項目の一覧（口座またはポイント）
+  function catItems(cat, m) {
+    if (cat.points) {
+      return state.data.points
+        .filter((p) => p.active || pointOf(m, p.id))
+        .map((p) => ({ kind: 'point', id: p.id, name: p.name, sub: POINT_KINDS[p.kind], unit: p.kind === 'mile' ? 'マイル' : 'pt', obj: p }));
+    }
+    return state.data.accounts
+      .filter((a) => cat.types.includes(a.type) && (a.active || balanceOf(m, a.id) != null))
+      .map((a) => ({ kind: 'account', id: a.id, name: a.name, sub: [TYPE[a.type] ? TYPE[a.type].label : a.type, a.institution, a.note].filter(Boolean).join('・'), unit: '円', obj: a }));
+  }
+  function itemValue(item, m) {
+    if (!m) return null;
+    if (item.kind === 'point') { const r = pointOf(m, item.id); return r ? r.amount : null; }
+    return balanceOf(m, item.id);
+  }
+  const fmtVal = (item, v) => (v == null ? '' : item.kind === 'point' ? `${num(v)} ${item.unit}` : yen(v));
+
   function renderInput() {
     const root = $('#view-input');
     if (!state.inputMonth) state.inputMonth = thisMonth();
+    const cat = INPUT_CATS.find((c) => c.id === state.inputCat);
+    if (cat) renderInputList(root, cat); else renderInputCats(root);
+  }
+
+  // ステップ1：何月分か と 大項目を選ぶ
+  function renderInputCats(root) {
     const m = state.inputMonth;
-    const hasData = months().includes(m);
-    const src = hasData ? m : prevMonthOf(m);
     const prev = prevMonthOf(m);
-
-    const accounts = state.data.accounts.filter((a) => a.active || balanceOf(m, a.id) != null);
-    const points = state.data.points.filter((p) => p.active || pointOf(m, p.id));
-
-    const fmt = (v) => (v == null ? '' : num(v));
-    const groupsHtml = ACCOUNT_TYPES.map((t) => {
-      const list = accounts.filter((a) => a.type === t.id);
-      if (!list.length) return '';
-      return `<h3>${t.label}</h3>` + list.map((a) => {
-        const p = prev ? balanceOf(prev, a.id) : null;
-        return `<div class="field-row">
-          <label class="name" for="acc-${a.id}">${esc(a.name)}${a.institution && a.institution !== a.name ? `<small>${esc(a.institution)}</small>` : ''}</label>
-          <input id="acc-${a.id}" class="money" type="text" inputmode="numeric" autocomplete="off" data-account="${a.id}" data-loan="${a.type === 'loan' ? 1 : 0}" value="${fmt(src ? balanceOf(src, a.id) : null)}" placeholder="0">
-          <div class="hint">${p != null ? '前回 ' + yen(p) : ''}</div>
-        </div>`;
-      }).join('');
-    }).join('');
-
-    const pointsHtml = points.map((p) => {
-      const rec = src ? pointOf(src, p.id) : null;
-      const prevRec = prev ? pointOf(prev, p.id) : null;
-      const unit = p.kind === 'mile' ? 'マイル' : 'pt';
-      return `<div class="field-row point-row">
-        <div class="name">${esc(p.name)}<small>${POINT_KINDS[p.kind]}${p.includeInTotal ? `・1${unit}＝${p.rate}円で計算` : '・総資産に含めない'}</small></div>
-        <label><span class="mini-label">残高（${unit}）</span><input class="money" type="text" inputmode="numeric" autocomplete="off" data-point="${p.id}" value="${fmt(rec ? rec.amount : null)}" placeholder="0"></label>
-        <label><span class="mini-label">直近の有効期限</span><input type="date" data-point-expiry="${p.id}" value="${rec && rec.expiry ? rec.expiry : ''}"></label>
-        <label><span class="mini-label">その日に失効する数</span><input class="money" type="text" inputmode="numeric" autocomplete="off" data-point-expamt="${p.id}" value="${fmt(rec ? rec.expiryAmount : null)}" placeholder="任意"></label>
-        <div class="hint">${prevRec ? '前回 ' + num(prevRec.amount) + ' ' + unit : ''}</div>
-      </div>`;
-    }).join('');
-
+    const hasData = months().includes(m);
     root.innerHTML = `
       <div class="toolbar">
-        <h1>月末の残高を入力</h1>
-        <label class="muted">入力する月 <input type="month" id="input-month" value="${m}" style="width:auto;margin-left:6px"></label>
+        <h1>${monthLabel(m)}末の入力</h1>
+        <label class="muted">月を変更 <input type="month" id="input-month" value="${m}" style="width:auto;margin-left:6px"></label>
       </div>
-      ${hasData
-        ? `<div class="notice">${monthLabel(m)}末のデータを修正しています。</div>`
-        : src ? `<div class="notice">${monthLabel(src)}末の値を入れてあります。変わったところだけ直して保存してください。</div>`
-          : `<div class="notice">${monthLabel(m)}末の残高を入力してください。空欄の口座は記録しません。</div>`}
-
-      <div class="card">
-        <h2>口座の残高 <a class="btn small" href="#settings">口座を追加・編集</a></h2>
-        ${groupsHtml || '<p class="muted">口座が登録されていません。「設定」から追加してください。</p>'}
+      <p class="muted" style="margin:0">入力する項目を選んでください。${prev ? `前月（${monthLabel(prev)}末）の値を見ながら入力できます。` : ''}</p>
+      <div class="cat-grid">
+        ${INPUT_CATS.map((c) => {
+          const items = catItems(c, m);
+          if (!items.length && c.id !== 'deposit') return '';
+          const done = items.filter((it) => itemValue(it, m) != null).length;
+          const complete = items.length && done === items.length;
+          return `<button type="button" class="cat-tile ${complete ? 'complete' : ''}" data-cat="${c.id}">
+            <span class="cat-icon" aria-hidden="true">${c.icon}</span>
+            <span class="cat-name">${c.label}</span>
+            <span class="cat-progress">${complete ? '✓ すべて入力済み' : `${done} / ${items.length} 件 入力済み`}</span>
+            <span class="cat-bar"><span style="width:${items.length ? (done / items.length) * 100 : 0}%"></span></span>
+          </button>`;
+        }).join('')}
       </div>
-
-      <div class="card">
-        <h2>ポイント・マイル <a class="btn small" href="#settings">ポイントを追加・編集</a></h2>
-        ${pointsHtml || '<p class="muted">ポイントが登録されていません。</p>'}
-      </div>
-
-      ${hasData ? `<div><button type="button" class="btn danger" id="delete-month">${monthLabel(m)}末のデータを削除</button></div>` : ''}
-
-      <div class="savebar">
-        <div><span class="muted">合計（純資産）</span> <span class="total" id="input-total"></span> <span id="input-delta" class="muted"></span></div>
-        <button type="button" class="btn primary" id="save-month">${monthLabel(m)}末として保存</button>
-      </div>
+      ${saveStatusHtml()}
+      ${hasData ? `<div style="margin-top:8px"><button type="button" class="btn danger small" id="delete-month">${monthLabel(m)}末のデータをすべて削除</button></div>` : ''}
     `;
-
     $('#input-month').addEventListener('change', (e) => {
       if (!/^\d{4}-\d{2}$/.test(e.target.value)) return;
       state.inputMonth = e.target.value; renderInput();
     });
-    root.querySelectorAll('input.money').forEach((inp) => {
-      inp.addEventListener('input', updateInputTotal);
-      inp.addEventListener('blur', () => {
-        const v = parseMoney(inp.value);
-        if (v != null && !Number.isNaN(v)) inp.value = num(v);
-      });
-    });
-    $('#save-month').addEventListener('click', saveMonth);
+    root.querySelectorAll('[data-cat]').forEach((b) => b.addEventListener('click', () => { state.inputCat = b.dataset.cat; renderInput(); window.scrollTo(0, 0); }));
     const del = $('#delete-month');
     if (del) del.addEventListener('click', async () => {
-      if (!confirm(`${monthLabel(m)}末のデータをすべて削除します。よろしいですか？`)) return;
+      if (SaveQueue.items.length) { toast('保存中です。少し待ってからもう一度押してください', true); return; }
+      if (!confirm(`${monthLabel(m)}末のデータを、すべての項目について削除します。\n元に戻せません。よろしいですか？`)) return;
       await run('deleteMonth', { month: m }, '削除中…', '削除しました');
       renderInput();
     });
-    updateInputTotal();
   }
 
-  function collectInput() {
-    const root = $('#view-input');
-    const errors = [];
-    const balances = [];
-    root.querySelectorAll('input[data-account]').forEach((inp) => {
-      const v = parseMoney(inp.value);
-      if (Number.isNaN(v)) errors.push(inp);
-      else if (v != null) balances.push({ accountId: inp.dataset.account, amount: v });
+  // ステップ2：大項目の中の一覧（見るだけ。タップで1件ずつ入力）
+  function renderInputList(root, cat) {
+    const m = state.inputMonth;
+    const prev = prevMonthOf(m);
+    const items = catItems(cat, m);
+    const missing = items.filter((it) => itemValue(it, m) == null && itemValue(it, prev) != null);
+    root.innerHTML = `
+      <div class="toolbar">
+        <button type="button" class="btn small" id="back-cats">← 項目の選択に戻る</button>
+        <span class="muted">${monthLabel(m)}末</span>
+      </div>
+      <div class="card">
+        <h2>${cat.icon} ${cat.label}</h2>
+        <p class="muted" style="margin:-6px 0 8px">金額を変えたい項目をタップしてください。</p>
+        ${items.length ? `<div class="item-list">${items.map((it, i) => {
+          const v = itemValue(it, m), p = itemValue(it, prev);
+          let diff = '';
+          if (v != null && p != null && v !== p) {
+            const d = v - p;
+            diff = `<span class="delta ${d > 0 ? 'up' : 'down'}">${it.kind === 'point' ? (d > 0 ? '+' : '−') + num(Math.abs(d)) : signedYen(d)}</span>`;
+          }
+          const rec = it.kind === 'point' ? pointOf(m, it.id) : null;
+          return `<button type="button" class="item-row" data-idx="${i}">
+            <span class="item-main"><span class="item-name">${esc(it.name)}</span><span class="muted item-sub">${esc(it.sub || '')}</span></span>
+            <span class="item-val">
+              ${v == null ? '<span class="badge neutral">未入力</span>' : `<strong>${fmtVal(it, v)}</strong>`}
+              <span class="muted item-prev">${p != null ? `前月 ${fmtVal(it, p)}` : ''} ${diff}</span>
+              ${rec && rec.expiry ? `<span class="muted item-prev">期限 ${rec.expiry.replace(/-/g, '/')}</span>` : ''}
+            </span>
+            <span class="item-chevron" aria-hidden="true">›</span>
+          </button>`;
+        }).join('')}</div>` : '<p class="muted">この項目に登録された口座はありません。「設定」から追加できます。</p>'}
+        ${missing.length ? `<div style="margin-top:12px"><button type="button" class="btn" id="copy-prev">未入力の ${missing.length} 件を前月と同じにする</button></div>` : ''}
+      </div>
+      ${saveStatusHtml()}
+    `;
+    $('#back-cats').addEventListener('click', () => { state.inputCat = null; renderInput(); window.scrollTo(0, 0); });
+    root.querySelectorAll('[data-idx]').forEach((b) => b.addEventListener('click', () => openItemEditor(cat, Number(b.dataset.idx))));
+    const cp = $('#copy-prev');
+    if (cp) cp.addEventListener('click', () => {
+      if (!confirm(`未入力の ${missing.length} 件に、前月（${monthLabel(prev)}末）と同じ値を入れて保存します。よろしいですか？`)) return;
+      const balances = [], pointBalances = [];
+      missing.forEach((it) => {
+        if (it.kind === 'point') {
+          const r = pointOf(prev, it.id);
+          pointBalances.push({ pointId: it.id, amount: r.amount, expiry: r.expiry || '', expiryAmount: r.expiryAmount });
+        } else balances.push({ accountId: it.id, amount: balanceOf(prev, it.id) });
+      });
+      saveEntries(m, balances, pointBalances);
+      renderInput();
+      toast(`${missing.length} 件を前月と同じにしました`);
     });
-    const pointBalances = [];
-    root.querySelectorAll('input[data-point]').forEach((inp) => {
-      const id = inp.dataset.point;
-      const v = parseMoney(inp.value);
-      const expAmtInp = root.querySelector(`input[data-point-expamt="${id}"]`);
-      const ea = parseMoney(expAmtInp.value);
-      if (Number.isNaN(v)) errors.push(inp);
-      if (Number.isNaN(ea)) errors.push(expAmtInp);
-      if (v != null && !Number.isNaN(v)) {
-        pointBalances.push({
-          pointId: id, amount: v,
-          expiry: root.querySelector(`input[data-point-expiry="${id}"]`).value || '',
-          expiryAmount: Number.isNaN(ea) ? null : ea,
-        });
+  }
+
+  // ステップ3：1件だけの入力画面
+  function openItemEditor(cat, idx) {
+    const m = state.inputMonth;
+    const prev = prevMonthOf(m);
+    const items = catItems(cat, m);
+    const it = items[idx];
+    if (!it) return;
+    const v = itemValue(it, m), p = itemValue(it, prev);
+    const rec = it.kind === 'point' ? pointOf(m, it.id) : null;
+    const prevRec = it.kind === 'point' && prev ? pointOf(prev, it.id) : null;
+    const hasNext = idx < items.length - 1;
+    const dlg = $('#edit-dialog');
+    const form = $('#edit-form');
+    form.innerHTML = `
+      <h2>${esc(it.name)}</h2>
+      <p class="muted" style="margin:-8px 0 12px">${monthLabel(m)}末 ・ ${idx + 1} / ${items.length} 件目</p>
+      <div class="form-grid">
+        <div class="prev-box">前月（${prev ? monthLabel(prev) + '末' : 'なし'}）：<strong>${p != null ? fmtVal(it, p) : '—'}</strong></div>
+        <label>${it.kind === 'point' ? `残高（${it.unit}）` : it.obj.type === 'loan' || it.obj.type === 'mortgage' ? '残高（円・借りている金額）' : '残高（円）'}
+          <input type="text" inputmode="numeric" autocomplete="off" class="money big-input" name="amount" value="${v != null ? num(v) : ''}" placeholder="${p != null ? num(p) : '0'}">
+        </label>
+        ${it.kind === 'point' ? `
+          <label>直近の有効期限（任意）<input type="date" name="expiry" value="${rec && rec.expiry ? rec.expiry : prevRec && prevRec.expiry ? prevRec.expiry : ''}"></label>
+          <label>その日に失効する数（任意）<input type="text" inputmode="numeric" autocomplete="off" class="money" name="expiryAmount" value="${rec && rec.expiryAmount != null ? num(rec.expiryAmount) : prevRec && prevRec.expiryAmount != null ? num(prevRec.expiryAmount) : ''}"></label>` : ''}
+        <div style="display:flex;gap:8px;flex-wrap:wrap">
+          ${p != null ? '<button type="button" class="btn small" data-same>前月と同じ</button>' : ''}
+          ${v != null ? '<button type="button" class="btn small danger" data-clear>この月の値を消す</button>' : ''}
+        </div>
+      </div>
+      <div class="form-actions">
+        <button type="button" class="btn" data-cancel>キャンセル</button>
+        <button type="button" class="btn" data-save>保存</button>
+        ${hasNext ? '<button type="submit" class="btn primary" data-next>保存して次へ ▶</button>' : ''}
+      </div>`;
+    const amountInput = form.querySelector('[name=amount]');
+    const close = () => dlg.close();
+    const commit = (goNext) => {
+      const a = parseMoney(amountInput.value);
+      if (a == null) { toast('金額を入力してください（消す場合は「この月の値を消す」）', true); amountInput.focus(); return; }
+      if (Number.isNaN(a)) { toast('数字で入力してください', true); amountInput.focus(); return; }
+      if (it.kind === 'point') {
+        const ea = parseMoney(form.querySelector('[name=expiryAmount]').value);
+        if (Number.isNaN(ea)) { toast('失効する数は数字で入力してください', true); return; }
+        saveEntries(m, [], [{ pointId: it.id, amount: a, expiry: form.querySelector('[name=expiry]').value || '', expiryAmount: ea }]);
+      } else {
+        saveEntries(m, [{ accountId: it.id, amount: a }], []);
       }
+      close();
+      renderInput();
+      if (goNext) openItemEditor(cat, idx + 1);
+    };
+    form.onsubmit = (e) => { e.preventDefault(); commit(hasNext); };
+    form.querySelector('[data-cancel]').addEventListener('click', close);
+    form.querySelector('[data-save]').addEventListener('click', () => commit(false));
+    const same = form.querySelector('[data-same]');
+    if (same) same.addEventListener('click', () => { amountInput.value = num(p); amountInput.focus(); });
+    const clr = form.querySelector('[data-clear]');
+    if (clr) clr.addEventListener('click', () => {
+      if (!confirm(`「${it.name}」の${monthLabel(m)}末の値を消します。よろしいですか？`)) return;
+      if (it.kind === 'point') saveEntries(m, [], [{ pointId: it.id, amount: null }]);
+      else saveEntries(m, [{ accountId: it.id, amount: null }], []);
+      close();
+      renderInput();
     });
-    return { balances, pointBalances, errors };
+    amountInput.addEventListener('blur', () => { const x = parseMoney(amountInput.value); if (x != null && !Number.isNaN(x)) amountInput.value = num(x); });
+    dlg.oncancel = null;
+    dlg.showModal();
+    amountInput.focus();
+    amountInput.select();
   }
 
-  function updateInputTotal() {
-    const { balances, pointBalances } = collectInput();
-    const accMap = Object.fromEntries(state.data.accounts.map((a) => [a.id, a]));
-    const ptMap = Object.fromEntries(state.data.points.map((p) => [p.id, p]));
-    let total = 0;
-    balances.forEach((b) => { const a = accMap[b.accountId]; total += a && a.type === 'loan' ? -b.amount : b.amount; });
-    pointBalances.forEach((p) => { const pt = ptMap[p.pointId]; if (pt && pt.includeInTotal) total += p.amount * (pt.rate ?? 1); });
-    $('#input-total').textContent = yen(total);
-    const prev = prevMonthOf(state.inputMonth);
-    $('#input-delta').textContent = prev ? `（${monthLabel(prev)}末比 ${signedYen(total - summary(prev).net)}）` : '';
+  // 画面のデータをすぐ書き換え、サーバーへの保存は裏で順番に行う
+  function saveEntries(month, balances, pointBalances) {
+    const now = new Date().toISOString();
+    balances.forEach((b) => {
+      state.data.balances = state.data.balances.filter((x) => !(x.month === month && x.accountId === b.accountId));
+      if (b.amount != null) state.data.balances.push({ month, accountId: b.accountId, amount: b.amount, updatedAt: now });
+    });
+    pointBalances.forEach((pb) => {
+      state.data.pointBalances = state.data.pointBalances.filter((x) => !(x.month === month && x.pointId === pb.pointId));
+      if (pb.amount != null) state.data.pointBalances.push({ month, pointId: pb.pointId, amount: pb.amount, expiry: pb.expiry || '', expiryAmount: pb.expiryAmount ?? null, updatedAt: now });
+    });
+    SaveQueue.push({ month, balances, pointBalances });
   }
 
-  async function saveMonth() {
-    const { balances, pointBalances, errors } = collectInput();
-    document.querySelectorAll('#view-input input').forEach((i) => i.style.borderColor = '');
-    if (errors.length) {
-      errors.forEach((i) => { i.style.borderColor = 'var(--critical)'; });
-      errors[0].focus();
-      toast('数字ではない入力があります（赤い枠の欄）', true);
-      return;
-    }
-    if (!balances.length && !pointBalances.length) { toast('入力された値がありません', true); return; }
-    const ok = await run('saveMonth', { month: state.inputMonth, balances, pointBalances }, '保存中…', `${monthLabel(state.inputMonth)}末の残高を保存しました`);
-    if (ok) { state.homeMonth = state.inputMonth; location.hash = '#home'; }
+  const SaveQueue = {
+    items: [],
+    running: false,
+    push(payload) { this.items.push(payload); updateSaveStatus(); this.run(); },
+    async run() {
+      if (this.running) return;
+      this.running = true;
+      while (this.items.length) {
+        try {
+          await Api.call('upsertMonth', this.items[0]);
+          this.items.shift();
+        } catch (e) {
+          const lost = this.items.length;
+          this.items = [];
+          this.running = false;
+          updateSaveStatus();
+          if (['AUTH', 'FORBIDDEN', 'PIN_REQUIRED', 'PIN_SETUP'].includes(e.code)) {
+            alert(`保存できなかった入力が ${lost} 件あります（ロックまたはログアウトのため）。\nもう一度ログインしてから入力し直してください。`);
+            if (e.code === 'PIN_REQUIRED') showPin('unlock', '一定時間操作がなかったため、ロックしました。');
+            else if (e.code === 'PIN_SETUP') showPin('setup');
+            else showLogin(e.message);
+          } else {
+            alert(`保存に失敗しました：${e.message}\n最新のデータを読み込み直します。`);
+            await run('getAll', {}, '読み込み中…');
+            if ((location.hash || '#home') === '#input') renderInput();
+          }
+          return;
+        }
+        updateSaveStatus();
+      }
+      this.running = false;
+      updateSaveStatus();
+    },
+  };
+  function saveStatusHtml() {
+    return `<div id="save-status" class="save-status" aria-live="polite">${saveStatusText()}</div>`;
   }
+  function saveStatusText() {
+    return SaveQueue.items.length ? `<span class="spinner small" aria-hidden="true"></span> 保存中…（残り ${SaveQueue.items.length} 件）` : '✓ 入力した内容はすべて保存されています';
+  }
+  function updateSaveStatus() {
+    const el = $('#save-status');
+    if (el) el.innerHTML = saveStatusText();
+  }
+  window.addEventListener('beforeunload', (e) => { if (SaveQueue.items.length) { e.preventDefault(); e.returnValue = ''; } });
 
   // ===== 設定 =====
   function renderSettings() {
@@ -887,6 +1087,17 @@
           db.points = db.points.filter((x) => x.id !== p.id);
           db.pointBalances = db.pointBalances.filter((b) => b.pointId !== p.id);
           break;
+        case 'upsertMonth':
+          (p.balances || []).forEach((b) => {
+            db.balances = db.balances.filter((x) => !(x.month === p.month && x.accountId === b.accountId));
+            if (b.amount != null) db.balances.push({ ...b, month: p.month });
+          });
+          (p.pointBalances || []).forEach((b) => {
+            db.pointBalances = db.pointBalances.filter((x) => !(x.month === p.month && x.pointId === b.pointId));
+            if (b.amount != null) db.pointBalances.push({ ...b, month: p.month });
+          });
+          this.save(db);
+          return new Promise((r) => setTimeout(() => r({ saved: true }), 400));
         case 'deleteMonth':
           db.balances = db.balances.filter((b) => b.month !== p.month);
           db.pointBalances = db.pointBalances.filter((b) => b.month !== p.month);

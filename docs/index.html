@@ -1,0 +1,63 @@
+<!DOCTYPE html>
+<html lang="ja">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="robots" content="noindex, nofollow">
+  <title>マイ資産帳</title>
+  <meta name="theme-color" content="#257de0">
+  <link rel="manifest" href="manifest.webmanifest">
+  <link rel="icon" href="icons/icon.svg" type="image/svg+xml">
+  <link rel="apple-touch-icon" href="icons/icon-180.png">
+  <meta name="apple-mobile-web-app-capable" content="yes">
+  <meta name="apple-mobile-web-app-title" content="マイ資産帳">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">マイ資産帳</div>
+    <nav class="tabs" id="tabs" hidden>
+      <a href="#home" data-view="home"><span class="tab-ico" aria-hidden="true">◎</span><span>ホーム</span></a>
+      <a href="#input" data-view="input"><span class="tab-ico" aria-hidden="true">✎</span><span>月末入力</span></a>
+      <a href="#settings" data-view="settings"><span class="tab-ico" aria-hidden="true">⚙</span><span>設定</span></a>
+    </nav>
+  </header>
+
+  <div id="demo-banner" class="demo-banner" hidden>
+    デモモードです。データはこの端末のブラウザにだけ保存されます（サンプルデータ入り）。
+  </div>
+
+  <main id="main">
+    <!-- ログイン -->
+    <section id="view-login" class="view" hidden>
+      <div class="card login-card">
+        <h1>マイ資産帳</h1>
+        <p>Google アカウントでログインしてください。</p>
+        <div id="gsi-button"></div>
+        <p id="login-message" class="login-message" role="alert"></p>
+      </div>
+    </section>
+
+    <!-- ホーム -->
+    <section id="view-home" class="view" hidden></section>
+
+    <!-- 月末入力 -->
+    <section id="view-input" class="view" hidden></section>
+
+    <!-- 設定 -->
+    <section id="view-settings" class="view" hidden></section>
+  </main>
+
+  <!-- 編集用ダイアログ -->
+  <dialog id="edit-dialog">
+    <form id="edit-form" method="dialog"></form>
+  </dialog>
+
+  <div id="busy" class="busy" hidden><div class="spinner" aria-hidden="true"></div><span id="busy-text">読み込み中…</span></div>
+  <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
+
+  <script src="config.js"></script>
+  <script src="vendor/chart.umd.min.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

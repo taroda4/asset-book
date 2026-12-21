@@ -1,0 +1,309 @@
+/**
+ * マイ資産帳 - データ保存用 API（Google Apps Script）
+ *
+ * このコードはスプレッドシートの「拡張機能 > Apps Script」に貼り付けて使います。
+ * 画面（GitHub Pages）から送られてきた依頼を受け取り、スプレッドシートに読み書きします。
+ *
+ * 事前設定（プロジェクトの設定 > スクリプト プロパティ）:
+ *   CLIENT_ID     … Google Cloud で発行した OAuth クライアント ID
+ *   ALLOWED_EMAIL … このアプリを使ってよい Google アカウントのメールアドレス
+ */
+
+// ===== シートの定義 =====
+const SHEETS = {
+  accounts: ['id', 'name', 'type', 'institution', 'sortOrder', 'active', 'note'],
+  balances: ['month', 'accountId', 'amount', 'updatedAt'],
+  points: ['id', 'name', 'kind', 'rate', 'includeInTotal', 'sortOrder', 'active'],
+  pointBalances: ['month', 'pointId', 'amount', 'expiry', 'expiryAmount', 'updatedAt'],
+};
+
+const NUMBER_FIELDS = ['amount', 'sortOrder', 'rate', 'expiryAmount'];
+const BOOLEAN_FIELDS = ['active', 'includeInTotal'];
+
+const ACCOUNT_TYPES = ['bank', 'securities', 'nisa', 'ideco', 'cash', 'emoney', 'crypto', 'other', 'loan'];
+const POINT_KINDS = ['point', 'mile'];
+
+const DEFAULT_POINTS = [
+  ['楽天ポイント', 'point'],
+  ['Vポイント', 'point'],
+  ['dポイント', 'point'],
+  ['Pontaポイント', 'point'],
+  ['PayPayポイント', 'point'],
+  ['ANAマイル', 'mile'],
+  ['JALマイル', 'mile'],
+];
+
+const DEFAULT_ACCOUNTS = [
+  ['SBI証券', 'securities', 'SBI証券'],
+  ['楽天証券', 'securities', '楽天証券'],
+];
+
+// ===== 初期設定（最初に1回だけ実行） =====
+function setup() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  Object.keys(SHEETS).forEach(function (name) {
+    const sh = ss.getSheetByName(name) || ss.insertSheet(name);
+    const headers = SHEETS[name];
+    sh.getRange(1, 1, 1, headers.length).setValues([headers]).setFontWeight('bold');
+    sh.setFrozenRows(1);
+  });
+
+  if (readTable_('points').length === 0) {
+    writeTable_('points', DEFAULT_POINTS.map(function (p, i) {
+      return { id: newId_(), name: p[0], kind: p[1], rate: 1, includeInTotal: true, sortOrder: i + 1, active: true };
+    }));
+  }
+  if (readTable_('accounts').length === 0) {
+    writeTable_('accounts', DEFAULT_ACCOUNTS.map(function (a, i) {
+      return { id: newId_(), name: a[0], type: a[1], institution: a[2], sortOrder: i + 1, active: true, note: '' };
+    }));
+  }
+
+  const props = PropertiesService.getScriptProperties();
+  const missing = ['CLIENT_ID', 'ALLOWED_EMAIL'].filter(function (k) { return !props.getProperty(k); });
+  if (missing.length) {
+    Logger.log('シートの準備は完了しました。次に、スクリプト プロパティ ' + missing.join(' と ') + ' を設定してください。');
+  } else {
+    Logger.log('準備はすべて完了しています。');
+  }
+}
+
+// ===== 入口 =====
+function doGet() {
+  return json_({ ok: true, message: 'マイ資産帳 API は動いています。' });
+}
+
+function doPost(e) {
+  try {
+    const req = JSON.parse((e && e.postData && e.postData.contents) || '{}');
+    verifyToken_(req.token);
+    const data = handle_(req.action, req.payload || {});
+    return json_({ ok: true, data: data });
+  } catch (err) {
+    const code = err && err.code ? err.code : 'ERROR';
+    return json_({ ok: false, code: code, error: String(err && err.message ? err.message : err) });
+  }
+}
+
+function handle_(action, payload) {
+  switch (action) {
+    case 'getAll':
+      return getAll_();
+    case 'saveAccounts':
+      return withLock_(function () { upsert_('accounts', payload.accounts, sanitizeAccount_); });
+    case 'savePoints':
+      return withLock_(function () { upsert_('points', payload.points, sanitizePoint_); });
+    case 'saveMonth':
+      return withLock_(function () { saveMonth_(payload); });
+    case 'deleteMonth':
+      return withLock_(function () { deleteMonth_(payload.month); });
+    default:
+      throw new Error('不明な操作です: ' + action);
+  }
+}
+
+// ===== ログイン確認 =====
+function verifyToken_(token) {
+  const props = PropertiesService.getScriptProperties();
+  const clientId = props.getProperty('CLIENT_ID');
+  const allowed = props.getProperty('ALLOWED_EMAIL');
+  if (!clientId || !allowed) {
+    throw appError_('CONFIG', 'サーバーの設定が終わっていません（スクリプト プロパティを確認してください）。');
+  }
+  if (!token) throw appError_('AUTH', 'ログインしてください。');
+
+  const cache = CacheService.getScriptCache();
+  const key = 'tok_' + hash_(token);
+  if (cache.get(key)) return;
+
+  const res = UrlFetchApp.fetch(
+    'https://oauth2.googleapis.com/tokeninfo?id_token=' + encodeURIComponent(token),
+    { muteHttpExceptions: true }
+  );
+  if (res.getResponseCode() !== 200) throw appError_('AUTH', 'ログインの有効期限が切れました。もう一度ログインしてください。');
+
+  const info = JSON.parse(res.getContentText());
+  if (info.aud !== clientId) throw appError_('AUTH', 'ログイン情報が正しくありません。');
+  if (String(info.email_verified) !== 'true') throw appError_('AUTH', 'メールアドレスが確認されていないアカウントです。');
+  if (String(info.email || '').toLowerCase() !== String(allowed).trim().toLowerCase()) {
+    throw appError_('FORBIDDEN', 'このアカウントでは利用できません。');
+  }
+  const ttl = Math.min(600, Number(info.exp) - Math.floor(Date.now() / 1000));
+  if (ttl > 0) cache.put(key, '1', ttl);
+}
+
+// ===== 各操作 =====
+function getAll_() {
+  return {
+    accounts: readTable_('accounts'),
+    balances: readTable_('balances'),
+    points: readTable_('points'),
+    pointBalances: readTable_('pointBalances'),
+  };
+}
+
+function upsert_(sheet, items, sanitize) {
+  if (!Array.isArray(items)) throw new Error('データの形式が正しくありません。');
+  const rows = readTable_(sheet);
+  items.forEach(function (raw) {
+    const item = sanitize(raw);
+    const idx = rows.findIndex(function (r) { return r.id === item.id; });
+    if (idx >= 0) rows[idx] = item; else rows.push(item);
+  });
+  writeTable_(sheet, rows);
+}
+
+function sanitizeAccount_(a) {
+  const name = String(a.name || '').trim();
+  if (!name) throw new Error('口座名を入力してください。');
+  if (ACCOUNT_TYPES.indexOf(a.type) < 0) throw new Error('口座の種類が正しくありません。');
+  return {
+    id: a.id ? String(a.id) : newId_(),
+    name: name,
+    type: a.type,
+    institution: String(a.institution || '').trim(),
+    sortOrder: Number(a.sortOrder) || 0,
+    active: a.active !== false,
+    note: String(a.note || ''),
+  };
+}
+
+function sanitizePoint_(p) {
+  const name = String(p.name || '').trim();
+  if (!name) throw new Error('ポイント名を入力してください。');
+  if (POINT_KINDS.indexOf(p.kind) < 0) throw new Error('ポイントの種類が正しくありません。');
+  const rate = Number(p.rate);
+  return {
+    id: p.id ? String(p.id) : newId_(),
+    name: name,
+    kind: p.kind,
+    rate: isFinite(rate) && rate >= 0 ? rate : 1,
+    includeInTotal: p.includeInTotal !== false,
+    sortOrder: Number(p.sortOrder) || 0,
+    active: p.active !== false,
+  };
+}
+
+function saveMonth_(payload) {
+  const month = checkMonth_(payload.month);
+  const now = new Date().toISOString();
+
+  const balances = readTable_('balances').filter(function (r) { return r.month !== month; });
+  (payload.balances || []).forEach(function (b) {
+    const amount = toNumber_(b.amount);
+    if (amount === null || !b.accountId) return;
+    balances.push({ month: month, accountId: String(b.accountId), amount: amount, updatedAt: now });
+  });
+  writeTable_('balances', balances);
+
+  const pbs = readTable_('pointBalances').filter(function (r) { return r.month !== month; });
+  (payload.pointBalances || []).forEach(function (p) {
+    const amount = toNumber_(p.amount);
+    if (amount === null || !p.pointId) return;
+    const expiry = /^\d{4}-\d{2}-\d{2}$/.test(String(p.expiry || '')) ? String(p.expiry) : '';
+    pbs.push({
+      month: month, pointId: String(p.pointId), amount: amount, expiry: expiry,
+      expiryAmount: toNumber_(p.expiryAmount), updatedAt: now,
+    });
+  });
+  writeTable_('pointBalances', pbs);
+}
+
+function deleteMonth_(month) {
+  month = checkMonth_(month);
+  writeTable_('balances', readTable_('balances').filter(function (r) { return r.month !== month; }));
+  writeTable_('pointBalances', readTable_('pointBalances').filter(function (r) { return r.month !== month; }));
+}
+
+// ===== シートの読み書き =====
+function readTable_(name) {
+  const sh = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(name);
+  if (!sh) throw new Error('シート「' + name + '」がありません。setup を実行してください。');
+  const headers = SHEETS[name];
+  const last = sh.getLastRow();
+  if (last < 2) return [];
+  const tz = SpreadsheetApp.getActiveSpreadsheet().getSpreadsheetTimeZone();
+  const values = sh.getRange(2, 1, last - 1, headers.length).getValues();
+  return values
+    .filter(function (row) { return row.some(function (v) { return v !== ''; }); })
+    .map(function (row) {
+      const obj = {};
+      headers.forEach(function (h, i) {
+        let v = row[i];
+        // シートを直接編集して日付に変換されてしまった場合も、文字列に戻して扱う
+        if (v instanceof Date) v = Utilities.formatDate(v, tz, h === 'month' ? 'yyyy-MM' : 'yyyy-MM-dd');
+        if (NUMBER_FIELDS.indexOf(h) >= 0) obj[h] = toNumber_(v);
+        else if (BOOLEAN_FIELDS.indexOf(h) >= 0) obj[h] = v === true || String(v).toUpperCase() === 'TRUE';
+        else obj[h] = String(v);
+      });
+      return obj;
+    });
+}
+
+function writeTable_(name, rows) {
+  const sh = SpreadsheetApp.getActiveSpreadsheet().getSheetByName(name);
+  const headers = SHEETS[name];
+  const last = sh.getLastRow();
+  if (last >= 2) sh.getRange(2, 1, last - 1, headers.length).clearContent();
+  if (!rows.length) return;
+  if (sh.getMaxRows() < rows.length + 1) sh.insertRowsAfter(sh.getMaxRows(), rows.length + 1 - sh.getMaxRows());
+  const values = rows.map(function (r) {
+    return headers.map(function (h) {
+      const v = r[h];
+      if (v === null || v === undefined) return '';
+      if (BOOLEAN_FIELDS.indexOf(h) >= 0) return v ? 'TRUE' : 'FALSE';
+      return NUMBER_FIELDS.indexOf(h) >= 0 ? v : String(v);
+    });
+  });
+  const range = sh.getRange(2, 1, rows.length, headers.length);
+  // 文字列（例: 2026-12）が日付に自動変換されないよう、文字列の列は書式を「書式なしテキスト」にする
+  headers.forEach(function (h, i) {
+    if (NUMBER_FIELDS.indexOf(h) < 0) sh.getRange(2, i + 1, rows.length, 1).setNumberFormat('@');
+  });
+  range.setValues(values);
+}
+
+// ===== 小さな道具 =====
+function withLock_(fn) {
+  const lock = LockService.getScriptLock();
+  lock.waitLock(20000);
+  try {
+    fn();
+  } finally {
+    lock.releaseLock();
+  }
+  return getAll_();
+}
+
+function checkMonth_(m) {
+  if (!/^\d{4}-(0[1-9]|1[0-2])$/.test(String(m || ''))) throw new Error('月の形式が正しくありません（例: 2026-12）。');
+  return String(m);
+}
+
+function toNumber_(v) {
+  if (v === null || v === undefined) return null;
+  const s = String(v).replace(/[,\s円¥]/g, '');
+  if (s === '') return null;
+  const n = Number(s);
+  return isFinite(n) ? n : null;
+}
+
+function newId_() {
+  return Utilities.getUuid().replace(/-/g, '').slice(0, 10);
+}
+
+function hash_(s) {
+  return Utilities.computeDigest(Utilities.DigestAlgorithm.SHA_256, s)
+    .map(function (b) { return ('0' + (b & 0xff).toString(16)).slice(-2); })
+    .join('');
+}
+
+function appError_(code, message) {
+  const e = new Error(message);
+  e.code = code;
+  return e;
+}
+
+function json_(obj) {
+  return ContentService.createTextOutput(JSON.stringify(obj)).setMimeType(ContentService.MimeType.JSON);
+}

@@ -332,12 +332,20 @@
   // 開業費・加盟金は「繰延資産」：毎月の経費には入れず、確定申告のときに経費にする額を決める
   const DEFERRED = ['開業費', '加盟金（繰延資産）'];
   const isDeferred = (e) => e.kind === 'expense' && DEFERRED.includes(e.account);
+  // 源泉徴収された所得税：経費ではなく税金の前払い（確定申告で精算）。仕訳は不要（売上の総額が事業主貸に入っているため）
+  const WITHHELD = '源泉所得税';
+  const isWithheld = (e) => e.kind === 'expense' && e.account === WITHHELD;
   const bizShare = (e) => (e.kind === 'income' ? e.amount : Math.round((e.amount * (e.ratio ?? 100)) / 100));
   function bizEntriesOf(prefix) { return state.data.bizEntries.filter((e) => e.date.startsWith(prefix)); }
   function bizTotals(list) {
-    let sales = 0, cost = 0, deferred = 0;
-    list.forEach((e) => { if (e.kind === 'income') sales += e.amount; else if (isDeferred(e)) deferred += e.amount; else cost += bizShare(e); });
-    return { sales, cost, profit: sales - cost, deferred };
+    let sales = 0, cost = 0, deferred = 0, withheld = 0;
+    list.forEach((e) => {
+      if (e.kind === 'income') sales += e.amount;
+      else if (isDeferred(e)) deferred += e.amount;
+      else if (isWithheld(e)) withheld += e.amount;
+      else cost += bizShare(e);
+    });
+    return { sales, cost, profit: sales - cost, deferred, withheld };
   }
 
   // ===== 画面切り替え =====
@@ -1514,7 +1522,7 @@
 
     // 科目別
     const byAcc = {};
-    yearList.forEach((e) => {
+    yearList.filter((e) => !isWithheld(e)).forEach((e) => {
       const k = e.kind + ':' + e.account;
       byAcc[k] = byAcc[k] || { kind: e.kind, account: e.account, total: 0, share: 0, n: 0 };
       byAcc[k].total += e.amount; byAcc[k].share += bizShare(e); byAcc[k].n += 1;
@@ -1548,6 +1556,7 @@
           <div class="stat"><div class="label">利益</div><div class="stat-num ${T.profit < 0 ? 'neg' : ''}">${yen(T.profit)}</div></div>
         </div>
         <p class="muted" style="margin:8px 0 0">利益＝売上 − 経費。青色申告特別控除（65万円）を引く前の金額です。</p>
+        ${T.withheld ? `<div class="notice" style="margin-top:10px">本部の入金から源泉徴収された所得税 ${yen(T.withheld)} は経費ではありません（税金の前払い）。確定申告書の「源泉徴収税額」に書く金額で、所得税の計算で差し引かれます。</div>` : ''}
         ${T.deferred ? `<div class="notice" style="margin-top:10px">開業費・加盟金（繰延資産）${yen(T.deferred)} は、上の経費に入れていません。今年いくら経費にするかは、確定申告の画面で決めます。</div>` : ''}
       </div>
 
@@ -1583,6 +1592,7 @@
             <span class="item-val">
               <strong>${e.kind === 'income' ? '' : '−'}${yen(bizShare(e))}</strong>
               ${isDeferred(e) ? '<span class="muted item-prev">繰延資産</span>' : ''}
+              ${isWithheld(e) ? '<span class="muted item-prev">経費ではありません</span>' : ''}
               ${e.kind === 'expense' && (e.ratio ?? 100) !== 100 ? `<span class="muted item-prev">${yen(e.amount)} × ${e.ratio}%</span>` : ''}
             </span>
             <span class="item-chevron" aria-hidden="true">›</span>
@@ -1709,35 +1719,41 @@
   function editHq(groupId, preset) {
     const list = groupId ? state.data.bizEntries.filter((x) => x.groupId === groupId) : [];
     const inc = list.find((x) => x.kind === 'income');
-    const roy = list.find((x) => x.kind === 'expense');
+    const roy = list.find((x) => x.kind === 'expense' && !isWithheld(x));
+    const wh = list.find(isWithheld);
     const d = (inc && inc.date) || (preset && preset.date) || todayStr();
     const form = bizDialog('売上（本部から一括）', `
       <label>入金日<input type="date" name="date" value="${d}" required></label>
       <label>何月分か・メモ（任意）<input type="text" name="memo" value="${esc(inc ? inc.memo : '')}" placeholder="例：12月分"></label>
-      ${moneyField('gross', '売上（ロイヤリティを引く前の金額）', inc ? inc.amount : '')}
-      ${moneyField('royalty', '差し引かれたロイヤリティ', roy ? roy.amount : '')}
+      ${moneyField('gross', '売上（請求書の売上の合計・消費税込み）', inc ? inc.amount : '')}
+      ${moneyField('royalty', '差し引かれたシステム広告サポート費（消費税込み）', roy ? roy.amount : '')}
+      ${moneyField('withheld', '差し引かれた源泉徴収税額（なければ空欄）', wh ? wh.amount : '')}
       <div class="prev-box">実際の入金額（通帳と照らし合わせてください）：<strong id="hq-net">—</strong><br><span class="muted">入金先：${esc(depositLabel())}</span></div>
     `, !groupId, (fd, again) => {
       const date = validDate(fd.get('date')); if (!date) return false;
       const gross = needMoney(fd, 'gross', '売上'); if (gross == null) return false;
       const r = parseMoney(fd.get('royalty'));
-      if (Number.isNaN(r)) { toast('ロイヤリティは数字で入力してください', true); return false; }
+      if (Number.isNaN(r)) { toast('システム広告サポート費は数字で入力してください', true); return false; }
+      const w = parseMoney(fd.get('withheld'));
+      if (Number.isNaN(w)) { toast('源泉徴収税額は数字で入力してください', true); return false; }
       const g = groupId || newId();
       const memo = String(fd.get('memo') || '').trim();
       const entries = [{ id: inc ? inc.id : newId(), date, kind: 'income', title: '月謝（本部から一括）', account: '売上高', amount: gross, ratio: 100, payment: 'personal', source: 'hq', student: '', memo, groupId: g }];
       const del = [];
-      if (r) entries.push({ id: roy ? roy.id : newId(), date, kind: 'expense', title: 'ロイヤリティ（本部入金から差し引き）', account: '支払手数料', amount: r, ratio: 100, payment: 'offset', source: 'hq', student: '', memo, groupId: g });
+      if (r) entries.push({ id: roy ? roy.id : newId(), date, kind: 'expense', title: roy ? roy.title : 'システム広告サポート費（本部入金から差し引き）', account: roy ? roy.account : '広告宣伝費', amount: r, ratio: 100, payment: 'offset', source: 'hq', student: '', memo, groupId: g });
       else if (roy) del.push(roy.id);
+      if (w) entries.push({ id: wh ? wh.id : newId(), date, kind: 'expense', title: '源泉徴収税額（本部入金から差し引き）', account: WITHHELD, amount: w, ratio: 100, payment: 'offset', source: 'hq', student: '', memo, groupId: g });
+      else if (wh) del.push(wh.id);
       saveBiz(entries, del);
       return true;
     }, () => {
-      if (!confirm('この本部からの入金（売上とロイヤリティ）を削除します。よろしいですか？')) return false;
+      if (!confirm('この本部からの入金（売上・差し引き分）を削除します。よろしいですか？')) return false;
       saveBiz([], list.map((x) => x.id));
       return true;
     });
     const upd = () => {
-      const g = parseMoney(form.querySelector('[name=gross]').value), r = parseMoney(form.querySelector('[name=royalty]').value) || 0;
-      form.querySelector('#hq-net').textContent = g != null && !Number.isNaN(g) && !Number.isNaN(r) ? yen(g - r) : '—';
+      const g = parseMoney(form.querySelector('[name=gross]').value), r = parseMoney(form.querySelector('[name=royalty]').value) || 0, w = parseMoney(form.querySelector('[name=withheld]').value) || 0;
+      form.querySelector('#hq-net').textContent = g != null && !Number.isNaN(g) && !Number.isNaN(r) && !Number.isNaN(w) ? yen(g - r - w) : '—';
     };
     form.querySelectorAll('input.money').forEach((i) => i.addEventListener('input', upd));
     upd();
@@ -1834,7 +1850,7 @@
   function exportBizCsv(y, list) {
     const head = ['日付', '区分', '内容', '勘定科目', '金額（総額）', '事業の割合（%）', '事業分の金額', '支払い・入金', '相手の科目', '生徒', 'メモ'];
     const rows = list.slice().sort((a, b) => a.date.localeCompare(b.date)).map((e) => [
-      e.date, e.kind === 'income' ? '売上' : '経費', e.title || '', e.account, e.amount, e.kind === 'income' ? 100 : (e.ratio ?? 100), bizShare(e), payLabel(e), contraOf(e), e.student || '', e.memo || '',
+      e.date, e.kind === 'income' ? '売上' : isWithheld(e) ? '源泉徴収' : '経費', e.title || '', e.account, e.amount, e.kind === 'income' ? 100 : (e.ratio ?? 100), isWithheld(e) ? 0 : bizShare(e), payLabel(e), isWithheld(e) ? '（仕訳なし：確定申告の源泉徴収税額）' : contraOf(e), e.student || '', e.memo || '',
     ]);
     const cell = (v) => { const t = String(v ?? ''); return /[",\n]/.test(t) ? `"${t.replace(/"/g, '""')}"` : t; };
     const csv = '\ufeff' + [head].concat(rows).map((r) => r.map(cell).join(',')).join('\r\n');

@@ -56,6 +56,7 @@
     bizbank: { label: '事業用の口座', contra: '普通預金' },
     bizcard: { label: '事業用のカード', contra: '未払金' },
     offset: { label: '売上の入金から差し引き（本部・Square）', contra: '事業主借' },
+    unpaid: { label: '未払い（翌年に支払う・12/31付けで入力）', contra: '未払金' },
   };
   const DEPOSITS = {
     personal: { contra: '事業主貸' },
@@ -351,13 +352,14 @@
   // ===== 画面切り替え =====
   function route() {
     const view = (location.hash || '#home').slice(1);
-    const valid = ['home', 'input', 'pl', 'biz', 'settings'].includes(view) ? view : 'home';
+    const valid = ['home', 'input', 'pl', 'biz', 'tax', 'settings'].includes(view) ? view : 'home';
     document.querySelectorAll('.view').forEach((v) => { v.hidden = v.id !== 'view-' + valid; });
-    document.querySelectorAll('#tabs a').forEach((a) => a.classList.toggle('active', a.dataset.view === valid));
+    document.querySelectorAll('#tabs a').forEach((a) => a.classList.toggle('active', a.dataset.view === (valid === 'tax' ? 'biz' : valid)));
     if (valid === 'home') renderHome();
     if (valid === 'input') { state.inputCat = null; renderInput(); }
     if (valid === 'pl') renderPl();
     if (valid === 'biz') renderBiz();
+    if (valid === 'tax') renderTax();
     if (valid === 'settings') renderSettings();
     window.scrollTo(0, 0);
   }
@@ -1547,6 +1549,7 @@
         <button type="button" class="btn primary" id="add-hq">＋ 売上（本部から一括）</button>
         <button type="button" class="btn primary" id="add-parent">＋ 売上（保護者から個別）</button>
         <button type="button" class="btn primary" id="add-expense">＋ 経費</button>
+        <a class="btn" href="#tax">📋 確定申告用の数字</a>
       </div>
 
       <div class="card">
@@ -1857,6 +1860,365 @@
     const a = document.createElement('a');
     a.href = URL.createObjectURL(new Blob([csv], { type: 'text/csv' }));
     a.download = `business_${y}.csv`;
+    document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+  }
+
+  // ===== 確定申告（青色申告決算書・仕訳帳・総勘定元帳） =====
+  const ASSET_ACCS = ['現金', '普通預金', '売掛金', '開業費', '加盟金（繰延資産）', '事業主貸'];
+  const LIAB_ACCS = ['未払金', '前受金', '事業主借'];
+  const REVENUE_ACCS = ['売上高', '雑収入'];
+  // 決算書の経費の行（この順番で並ぶ）。科目名が違うものは右の名前で集計
+  const PL_ROWS = ['租税公課', '荷造運賃', '水道光熱費', '旅費交通費', '通信費', '広告宣伝費', '接待交際費', '損害保険料', '修繕費', '消耗品費', '減価償却費', '福利厚生費', '給料賃金', '外注工賃', '利子割引料', '地代家賃', '貸倒金'];
+  const PL_ALIAS = { '外注費': '外注工賃' };
+  const KAMEI = '加盟金（繰延資産）', KAIGYO = '開業費';
+  const KAMEI_YEARS = 5;
+
+  function taxSettings(y) {
+    try { return JSON.parse(setting('tax.' + y, '{}')) || {}; } catch (e) { return {}; }
+  }
+  function saveTaxSettings(y, patch) {
+    const v = JSON.stringify({ ...taxSettings(y), ...patch });
+    const key = 'tax.' + y;
+    const r = state.data.settings.find((x) => x.key === key);
+    if (r) r.value = v; else state.data.settings.push({ key, value: v });
+    SaveQueue.push('saveSettings', { settings: [{ key, value: v }] });
+  }
+  const bizStartYear = () => { const ds = state.data.bizEntries.map((e) => e.date).sort(); return ds.length ? Number(ds[0].slice(0, 4)) : new Date().getFullYear(); };
+
+  // 繰延資産の償却（その年の分）。加盟金：支出した月から5年で月割りの均等償却。開業費：任意償却（初期値は残り全額）
+  function amortization(y) {
+    const lines = [];
+    state.data.bizEntries.filter((e) => e.kind === 'expense' && e.account === KAMEI && Number(e.date.slice(0, 4)) <= y).forEach((e) => {
+      const start = Number(e.date.slice(0, 4)) * 12 + Number(e.date.slice(5, 7)) - 1;
+      const total = KAMEI_YEARS * 12;
+      const done = Math.max(0, Math.min(total, y * 12 - start));
+      const now = Math.max(0, Math.min(total, (y + 1) * 12 - start)) - done;
+      const before = done >= total ? e.amount : Math.floor((e.amount * done) / total);
+      const upto = done + now >= total ? e.amount : Math.floor((e.amount * (done + now)) / total);
+      lines.push({ entry: e, account: KAMEI, name: e.title || '加盟金', acquired: e.date.slice(0, 7), cost: e.amount, method: '均等償却', years: KAMEI_YEARS, rate: '0.200', months: now, amount: upto - before, rest: e.amount - upto });
+    });
+    const kTotal = state.data.bizEntries.filter((e) => e.kind === 'expense' && e.account === KAIGYO && Number(e.date.slice(0, 4)) <= y).reduce((s, e) => s + e.amount, 0);
+    if (kTotal) {
+      let used = 0;
+      for (let yy = bizStartYear(); yy < y; yy++) used += kaigyoOf(yy, kTotal - used, yy);
+      const rest = kTotal - used;
+      const amt = kaigyoOf(y, rest, y);
+      const first = state.data.bizEntries.filter((e) => e.account === KAIGYO).map((e) => e.date).sort()[0];
+      lines.push({ account: KAIGYO, name: '開業費', acquired: first.slice(0, 7), cost: kTotal, method: '任意償却', years: '—', rate: '—', months: '—', amount: amt, rest: rest - amt, max: rest });
+    }
+    return lines;
+  }
+  function kaigyoOf(yy, rest) {
+    const v = taxSettings(yy).kaigyohi;
+    const n = v == null || v === '' ? rest : Number(v);
+    return Math.max(0, Math.min(rest, Number.isFinite(n) ? n : rest));
+  }
+
+  // 仕訳を作る（年ごと）。按分した経費は事業分だけ。源泉徴収税額は仕訳なし（売上の総額が事業主貸に入っているため）
+  function journalOf(y) {
+    const J = [];
+    const add = (date, dr, cr, amount, memo) => { if (amount) J.push({ date, dr, cr, amount, memo }); };
+    const prev = String(y - 1);
+    // 前年末の前受金・未払金を振り戻す
+    const pts = taxSettings(y - 1);
+    bizEntriesOf(prev + '-').forEach((e) => {
+      if (e.kind === 'income' && (pts.maeuke || []).includes(e.id)) add(`${y}-01-01`, '前受金', e.account, e.amount, `前年に受け取った分を今年の売上に（${e.title || ''}${e.memo ? '・' + e.memo : ''}）`);
+      if (e.kind === 'expense' && e.payment === 'unpaid' && !isWithheld(e)) add(`${y}-01-01`, '未払金', '事業主借', isDeferred(e) ? e.amount : bizShare(e), `前年末の未払金を個人のお金で支払い（${e.title || e.account}）`);
+    });
+    const ts = taxSettings(y);
+    bizEntriesOf(y + '-').slice().sort((a, b) => a.date.localeCompare(b.date)).forEach((e) => {
+      const memo = [e.title, e.student, e.memo].filter(Boolean).join('・');
+      if (e.kind === 'income') add(e.date, (DEPOSITS[e.payment] || DEPOSITS.personal).contra, e.account, e.amount, memo);
+      else if (isWithheld(e)) return;
+      else add(e.date, e.account, (PAYMENTS[e.payment] || PAYMENTS.personal).contra, isDeferred(e) ? e.amount : bizShare(e), memo);
+    });
+    bizEntriesOf(y + '-').filter((e) => e.kind === 'income' && (ts.maeuke || []).includes(e.id)).forEach((e) => add(`${y}-12-31`, e.account, '前受金', e.amount, `来年分の月謝を前受金に（${e.title || ''}${e.memo ? '・' + e.memo : ''}）`));
+    amortization(y).forEach((a) => add(`${y}-12-31`, '減価償却費', a.account, a.amount, `繰延資産の償却（${a.name}）`));
+    return J;
+  }
+
+  // 貸借対照表の残高（借方をプラス）。前の年からの資産・負債を引き継ぐ
+  function balancesAt(y) {
+    const open = {};
+    const real = ASSET_ACCS.concat(LIAB_ACCS).filter((a) => a !== '事業主貸' && a !== '事業主借');
+    for (let yy = bizStartYear(); yy < y; yy++) journalOf(yy).forEach((j) => {
+      if (real.includes(j.dr)) open[j.dr] = (open[j.dr] || 0) + j.amount;
+      if (real.includes(j.cr)) open[j.cr] = (open[j.cr] || 0) - j.amount;
+    });
+    const end = { ...open };
+    journalOf(y).forEach((j) => { end[j.dr] = (end[j.dr] || 0) + j.amount; end[j.cr] = (end[j.cr] || 0) - j.amount; });
+    return { open, end };
+  }
+
+  function taxReport(y) {
+    const J = journalOf(y);
+    const sum = (acc) => J.reduce((s, j) => s + (j.dr === acc ? j.amount : 0) - (j.cr === acc ? j.amount : 0), 0);
+    const sales = -sum('売上高'), misc = -sum('雑収入');
+    const expAccs = [...new Set(J.flatMap((j) => [j.dr, j.cr]))].filter((a) => !ASSET_ACCS.includes(a) && !LIAB_ACCS.includes(a) && !REVENUE_ACCS.includes(a));
+    const rows = Object.fromEntries(PL_ROWS.map((r) => [r, 0]));
+    const blanks = {};
+    let zatsuBase = 0;
+    expAccs.forEach((a) => {
+      const v = sum(a), k = PL_ALIAS[a] || a;
+      if (k === '雑費') zatsuBase += v; else if (k in rows) rows[k] += v; else blanks[k] = (blanks[k] || 0) + v;
+    });
+    // 決算書の空欄の行は6つまで。入りきらない科目は雑費に含める
+    const blankList = Object.entries(blanks).filter(([, v]) => v).sort((a, b) => b[1] - a[1]);
+    const overflow = blankList.slice(6);
+    const zatsu = zatsuBase + overflow.reduce((s, [, v]) => s + v, 0);
+    const expense = Object.values(rows).reduce((s, v) => s + v, 0) + blankList.reduce((s, [, v]) => s + v, 0) + zatsuBase;
+    const revenue = sales + misc;
+    const before = revenue - expense;
+    const blue = before > 0 ? Math.min(650000, before) : 0;
+    const monthly = Array.from({ length: 12 }, (_, i) => {
+      const m = `${y}-${String(i + 1).padStart(2, '0')}`;
+      return J.filter((j) => j.date.startsWith(m)).reduce((s, j) => s + (j.cr === '売上高' ? j.amount : 0) - (j.dr === '売上高' ? j.amount : 0), 0);
+    });
+    const list = bizEntriesOf(y + '-');
+    const rentList = list.filter((e) => e.kind === 'expense' && e.account === '地代家賃');
+    const withheld = list.filter(isWithheld);
+    const hqIncome = list.filter((e) => e.kind === 'income' && e.source === 'hq').reduce((s, e) => s + e.amount, 0);
+    return {
+      J, sales, misc, revenue, rows, blanks: blankList.slice(0, 6), overflow, zatsu, expense, before, blue, income: before - blue, monthly,
+      rentTotal: rentList.reduce((s, e) => s + e.amount, 0), rentShare: rentList.reduce((s, e) => s + bizShare(e), 0),
+      withheld: withheld.reduce((s, e) => s + e.amount, 0), hqIncome, amort: amortization(y), bs: balancesAt(y),
+    };
+  }
+
+  function renderTax() {
+    const root = $('#view-tax');
+    destroyCharts();
+    const years = bizYears();
+    if (!years.length) { root.innerHTML = '<div class="card empty"><p>事業の帳簿にまだ記録がありません。</p><p><a class="btn" href="#biz">事業の帳簿へ</a></p></div>'; return; }
+    // 1〜3月は前の年の申告をする時期なので、前の年を最初に表示
+    const lastYear = String(new Date().getFullYear() - 1);
+    if (!state.taxYear || !years.includes(state.taxYear)) state.taxYear = new Date().getMonth() < 3 && years.includes(lastYear) ? lastYear : years[years.length - 1];
+    const y = state.taxYear, Y = Number(y);
+    const R = taxReport(Y);
+    const ts = taxSettings(Y);
+    const c = (n) => `<button type="button" class="copy-btn" data-copy="${Math.round(n)}" aria-label="${Math.round(n)} をコピー">コピー</button>`;
+    const ct = (t) => (t ? `<button type="button" class="copy-btn" data-copy="${esc(t)}">コピー</button>` : '');
+    const line = (label, n, opt = {}) => `<tr class="${opt.cls || ''}"><td>${label}</td><td class="num">${yen(n)}</td><td class="copy-cell">${opt.nocopy ? '' : c(n)}</td></tr>`;
+    const tline = (label, t) => `<tr><td>${label}</td><td>${esc(t || '（未入力）')}</td><td class="copy-cell">${ct(t)}</td></tr>`;
+    const decIncome = bizEntriesOf(y + '-12').filter((e) => e.kind === 'income');
+    const bsRow = (a, label) => `<tr><td>${label || a}</td><td class="num">${yen(Math.abs(R.bs.open[a] || 0))}</td><td class="copy-cell">${c(Math.abs(R.bs.open[a] || 0))}</td><td class="num">${yen(Math.abs(R.bs.end[a] || 0))}</td><td class="copy-cell">${c(Math.abs(R.bs.end[a] || 0))}</td></tr>`;
+    const openAsset = ASSET_ACCS.reduce((s, a) => s + (R.bs.open[a] || 0), 0), openLiab = -LIAB_ACCS.reduce((s, a) => s + (R.bs.open[a] || 0), 0);
+    const motoire = openAsset - openLiab;
+    const endAsset = ASSET_ACCS.reduce((s, a) => s + (R.bs.end[a] || 0), 0), endLiab = -LIAB_ACCS.reduce((s, a) => s + (R.bs.end[a] || 0), 0);
+    const balanced = Math.round(endAsset) === Math.round(endLiab + motoire + R.before);
+    const shownAssets = ASSET_ACCS.filter((a) => a === '事業主貸' || R.bs.open[a] || R.bs.end[a]);
+    const shownLiabs = LIAB_ACCS.filter((a) => a === '事業主借' || R.bs.open[a] || R.bs.end[a]);
+    const kaigyo = R.amort.find((a) => a.account === KAIGYO);
+    const accs = [...new Set(R.J.flatMap((j) => [j.dr, j.cr]))].sort((a, b) => order(a) - order(b));
+    if (!state.ledgerAcc || !accs.includes(state.ledgerAcc)) state.ledgerAcc = accs[0];
+
+    root.innerHTML = `
+      <div class="toolbar">
+        <h1>確定申告用の数字</h1>
+        <label class="muted">年
+          <select id="tax-year" style="width:auto;margin-left:6px">${years.slice().reverse().map((x) => `<option value="${x}" ${x === y ? 'selected' : ''}>${x}年分</option>`).join('')}</select>
+        </label>
+      </div>
+      <p><a href="#biz" class="link-btn">← 事業の帳簿に戻る</a></p>
+      <div class="notice">国税庁の「確定申告書等作成コーナー」で「青色申告決算書」を作るときに、上から順に入力してください。「コピー」で、カンマなしの数字をコピーできます。65万円の控除は e-Tax で提出したときだけ受けられます。</div>
+
+      <div class="card">
+        <h2>年末の確認</h2>
+        <h3 class="sub-title">開業費をいくら今年の経費にするか（任意償却）</h3>
+        ${kaigyo ? `<form id="kaigyo-form" class="inline-form">
+          <p class="muted" style="margin-top:0">まだ経費にしていない開業費：${yen(kaigyo.max)}。好きな額を経費にでき、残りは来年以降に回せます。給与など、ほかの所得と相殺したいときは全額にします。</p>
+          ${moneyField('kaigyohi', '今年経費にする額', kaigyo.amount)}
+          <div class="form-actions"><button type="button" class="btn" id="kaigyo-all">全額にする</button><button type="submit" class="btn primary">決定</button></div>
+        </form>` : '<p class="muted">開業費はありません。</p>'}
+        <h3 class="sub-title">12月に受け取った「来年分」の売上</h3>
+        <p class="muted" style="margin-top:0">12月中に受け取った1月分以降の月謝にチェックを入れると「前受金」になり、来年の売上になります。</p>
+        ${decIncome.length ? `<div class="check-list">${decIncome.map((e) => `<label class="check-row"><input type="checkbox" data-maeuke="${e.id}" ${(ts.maeuke || []).includes(e.id) ? 'checked' : ''}> <span>${e.date.slice(5).replace('-', '/')}・${esc(e.title || '')}${e.student ? `（${esc(e.student)}）` : ''}${e.memo ? `<br><span class="muted">${esc(e.memo)}</span>` : ''}</span><strong class="num">${yen(e.amount)}</strong></label>`).join('')}</div>` : '<p class="muted">12月の売上はまだありません。</p>'}
+        <p class="muted">12月分の経費を来年1月に払うもの（家賃など）は、「事業」→「＋ 経費」で日付を 12/31、支払い方法を「未払い（翌年に支払う）」にして入れてください。</p>
+      </div>
+
+      <div class="card">
+        <h2>決算書 1ページ目：損益計算書</h2>
+        <div class="table-scroll"><table class="tax-table">
+          <tbody>
+            ${line('売上（収入）金額（雑収入を含む）', R.revenue, { cls: 'strong' })}
+            ${line('差引原価（仕入れはないので 0）', 0, { nocopy: true })}
+            ${line('差引金額', R.revenue)}
+            <tr class="group"><td colspan="3">経費</td></tr>
+            ${PL_ROWS.filter((r) => R.rows[r]).map((r) => line(r, R.rows[r])).join('')}
+            ${R.blanks.map(([k, v]) => `<tr><td>${esc(k)} <span class="muted">（空欄の行に科目名を書く）</span> ${ct(k)}</td><td class="num">${yen(v)}</td><td class="copy-cell">${c(v)}</td></tr>`).join('')}
+            ${R.zatsu ? line('雑費' + (R.overflow.length ? `（${R.overflow.map(([k]) => esc(k)).join('・')} を含む）` : ''), R.zatsu) : ''}
+            ${line('経費の計', R.expense, { cls: 'strong' })}
+            ${line('差引金額', R.before)}
+            ${line('青色申告特別控除前の所得金額', R.before, { cls: 'strong' })}
+            ${line('青色申告特別控除額', R.blue)}
+            ${line('所得金額', R.income, { cls: 'strong' })}
+          </tbody>
+        </table></div>
+        <p class="muted">入力していない経費の行は 0（空欄）のままにします。${R.before < 0 ? '今年は赤字のため、青色申告特別控除は 0 円です。赤字は給与などほかの所得と自動で相殺されます。' : R.blue < 650000 ? '青色申告特別控除は、控除前の所得金額までしか引けません。' : ''}</p>
+      </div>
+
+      <div class="card">
+        <h2>決算書 2ページ目</h2>
+        <h3 class="sub-title">月別売上（収入）金額</h3>
+        <div class="table-scroll"><table class="tax-table">
+          <tbody>${R.monthly.map((v, i) => line(`${i + 1}月`, v)).join('')}
+            ${R.misc ? line('雑収入', R.misc) : ''}
+            ${line('計', R.sales + R.misc, { cls: 'strong' })}</tbody>
+        </table></div>
+        ${R.rentTotal ? `<h3 class="sub-title">地代家賃の内訳</h3>
+        <form id="rent-form" class="inline-form">
+          <label>支払先の住所<input type="text" name="address" value="${esc((ts.landlord || {}).address || '')}"></label>
+          <label>支払先の氏名・名称<input type="text" name="name" value="${esc((ts.landlord || {}).name || '')}"></label>
+          <label>賃借物件<input type="text" name="property" value="${esc((ts.landlord || {}).property || '教室')}"></label>
+          <div class="form-actions"><button type="submit" class="btn">保存</button></div>
+        </form>
+        <div class="table-scroll"><table class="tax-table"><tbody>
+          ${tline('支払先の住所', (ts.landlord || {}).address)}
+          ${tline('支払先の氏名', (ts.landlord || {}).name)}
+          ${tline('賃借物件', (ts.landlord || {}).property || '教室')}
+          ${line('本年中の賃借料', R.rentTotal)}
+          ${line('左の賃借料のうち必要経費算入額', R.rentShare)}
+        </tbody></table></div>` : ''}
+      </div>
+
+      <div class="card">
+        <h2>決算書 3ページ目：減価償却費の計算</h2>
+        ${R.amort.length ? R.amort.map((a) => `
+          <h3 class="sub-title">${esc(a.name)}（繰延資産）</h3>
+          <div class="table-scroll"><table class="tax-table"><tbody>
+            ${tline('減価償却資産の名称等', a.name)}
+            ${tline('取得年月', `${a.acquired.slice(0, 4)}年${Number(a.acquired.slice(5))}月`)}
+            ${line('取得価額（償却保証額）', a.cost)}
+            ${line('償却の基礎になる金額', a.cost)}
+            ${tline('償却方法', a.method)}
+            ${a.method === '均等償却' ? `${tline('耐用年数', a.years + '年')}${tline('償却率', a.rate)}${tline('本年中の償却期間', `${a.months}/12`)}` : ''}
+            ${line('本年分の普通償却費', a.amount)}
+            ${line('本年分の償却費合計', a.amount)}
+            ${tline('事業専用割合', '100%')}
+            ${line('本年分の必要経費算入額', a.amount, { cls: 'strong' })}
+            ${line('未償却残高（期末残高）', a.rest)}
+          </tbody></table></div>`).join('') : '<p class="muted">償却するものはありません。</p>'}
+        <p class="muted">繰延資産の償却費は、1ページ目の「減価償却費」に入っています。</p>
+      </div>
+
+      <div class="card">
+        <h2>決算書 4ページ目：貸借対照表</h2>
+        <p class="muted" style="margin-top:0">期首は「1月1日（その年に開業したときは開業日）」、期末は「12月31日」の金額です。</p>
+        <div class="table-scroll"><table class="tax-table bs-table">
+          <thead><tr><th>資産の部</th><th class="num">期首</th><th></th><th class="num">期末</th><th></th></tr></thead>
+          <tbody>${shownAssets.map((a) => bsRow(a, a === KAMEI ? '加盟金（繰延資産）' : a === KAIGYO ? '開業費（繰延資産）' : a)).join('')}
+            <tr class="strong"><td>合計</td><td class="num">${yen(openAsset)}</td><td></td><td class="num">${yen(endAsset)}</td><td></td></tr></tbody>
+          <thead><tr><th>負債・資本の部</th><th class="num">期首</th><th></th><th class="num">期末</th><th></th></tr></thead>
+          <tbody>${shownLiabs.map((a) => bsRow(a)).join('')}
+            <tr><td>元入金</td><td class="num">${yen(motoire)}</td><td class="copy-cell">${c(motoire)}</td><td class="num">${yen(motoire)}</td><td class="copy-cell">${c(motoire)}</td></tr>
+            <tr><td>青色申告特別控除前の所得金額</td><td class="num"></td><td></td><td class="num">${yen(R.before)}</td><td class="copy-cell">${c(R.before)}</td></tr>
+            <tr class="strong"><td>合計</td><td class="num">${yen(openLiab + motoire)}</td><td></td><td class="num">${yen(endLiab + motoire + R.before)}</td><td></td></tr></tbody>
+        </table></div>
+        <p class="${balanced ? 'muted' : 'neg-text'}">${balanced ? '✓ 資産の合計と、負債・資本の合計が一致しています。' : '⚠ 合計が一致していません。入力を確認してください。'}</p>
+      </div>
+
+      <div class="card">
+        <h2>確定申告書に書く数字</h2>
+        <div class="table-scroll"><table class="tax-table"><tbody>
+          ${line('第一表 収入金額等「事業（営業等）」', R.revenue)}
+          ${line('第一表 所得金額等「事業（営業等）」', R.income)}
+          ${line('第一表「源泉徴収税額」（事業の分。給与の分は源泉徴収票から別に入力）', R.withheld)}
+        </tbody></table></div>
+        ${R.withheld ? `<h3 class="sub-title">第二表「所得の内訳（所得税及び復興特別所得税の源泉徴収税額）」</h3>
+        <form id="payer-form" class="inline-form">
+          <label>種目<input type="text" name="kind" value="${esc((ts.payer || {}).kind || '授業委託料')}"></label>
+          <label>支払者の名称<input type="text" name="name" value="${esc((ts.payer || {}).name || '')}"></label>
+          <label>支払者の所在地<input type="text" name="address" value="${esc((ts.payer || {}).address || '')}"></label>
+          <div class="form-actions"><button type="submit" class="btn">保存</button></div>
+        </form>
+        <div class="table-scroll"><table class="tax-table"><tbody>
+          ${tline('所得の種類', '事業（営業等）')}
+          ${tline('種目', (ts.payer || {}).kind || '授業委託料')}
+          ${tline('支払者の名称', (ts.payer || {}).name)}
+          ${tline('支払者の所在地', (ts.payer || {}).address)}
+          ${line('収入金額（消費税込み）', R.hqIncome)}
+          ${line('源泉徴収税額', R.withheld)}
+        </tbody></table></div>` : ''}
+      </div>
+
+      <div class="card">
+        <h2>仕訳帳 <span class="muted" style="font-weight:400;font-size:13px">${R.J.length}件</span></h2>
+        <p class="muted" style="margin-top:0">65万円控除のために7年間保存する帳簿です。CSV で保存しておけます。</p>
+        <div class="form-actions" style="justify-content:flex-start"><button type="button" class="btn" id="journal-csv">仕訳帳を CSV で保存</button><button type="button" class="btn" id="ledger-csv">総勘定元帳を CSV で保存</button></div>
+        <details><summary>仕訳帳を見る</summary>
+        <div class="table-scroll"><table class="journal-table">
+          <thead><tr><th>日付</th><th>借方</th><th class="num">金額</th><th>貸方</th><th class="num">金額</th><th>摘要</th></tr></thead>
+          <tbody>${R.J.map((j) => `<tr><td>${j.date.slice(5).replace('-', '/')}</td><td>${esc(j.dr)}</td><td class="num">${yen(j.amount)}</td><td>${esc(j.cr)}</td><td class="num">${yen(j.amount)}</td><td class="muted">${esc(j.memo)}</td></tr>`).join('')}</tbody>
+        </table></div></details>
+      </div>
+
+      <div class="card">
+        <h2>総勘定元帳
+          <select id="ledger-acc" style="width:auto">${accs.map((a) => `<option ${a === state.ledgerAcc ? 'selected' : ''}>${esc(a)}</option>`).join('')}</select>
+        </h2>
+        <div class="table-scroll">${ledgerTable(Y, state.ledgerAcc, R)}</div>
+      </div>`;
+
+    $('#tax-year').addEventListener('change', (e) => { state.taxYear = e.target.value; renderTax(); });
+    $('#ledger-acc').addEventListener('change', (e) => { state.ledgerAcc = e.target.value; renderTax(); });
+    root.querySelectorAll('[data-copy]').forEach((b) => b.addEventListener('click', () => copyText(b.dataset.copy)));
+    root.querySelectorAll('[data-maeuke]').forEach((b) => b.addEventListener('change', () => {
+      const ids = [...root.querySelectorAll('[data-maeuke]:checked')].map((x) => x.dataset.maeuke);
+      saveTaxSettings(Y, { maeuke: ids }); renderTax();
+    }));
+    const kf = $('#kaigyo-form');
+    if (kf) {
+      kf.addEventListener('submit', (e) => {
+        e.preventDefault();
+        const v = parseMoney(kf.kaigyohi.value);
+        if (v == null || Number.isNaN(v) || v < 0) { toast('金額を数字で入力してください', true); return; }
+        if (v > kaigyo.max) { toast(`まだ経費にしていない額（${yen(kaigyo.max)}）までです`, true); return; }
+        saveTaxSettings(Y, { kaigyohi: v }); toast('保存しました'); renderTax();
+      });
+      $('#kaigyo-all').addEventListener('click', () => { saveTaxSettings(Y, { kaigyohi: null }); toast('全額にしました'); renderTax(); });
+    }
+    const textForm = (id, key) => { const f = $(id); if (f) f.addEventListener('submit', (e) => { e.preventDefault(); saveTaxSettings(Y, { [key]: Object.fromEntries([...new FormData(f)].map(([k, v]) => [k, String(v).trim()])) }); toast('保存しました'); renderTax(); }); };
+    textForm('#rent-form', 'landlord');
+    textForm('#payer-form', 'payer');
+    $('#journal-csv').addEventListener('click', () => downloadCsv(`journal_${y}.csv`, [['日付', '借方科目', '借方金額', '貸方科目', '貸方金額', '摘要']].concat(R.J.map((j) => [j.date, j.dr, j.amount, j.cr, j.amount, j.memo]))));
+    $('#ledger-csv').addEventListener('click', () => downloadCsv(`ledger_${y}.csv`, [['勘定科目', '日付', '相手科目', '摘要', '借方', '貸方', '残高']].concat(accs.flatMap((a) => ledgerRows(Y, a, R).map((r) => [a, r.date, r.other, r.memo, r.dr || '', r.cr || '', r.bal])))));
+  }
+  const order = (a) => { const all = ASSET_ACCS.concat(LIAB_ACCS, REVENUE_ACCS, PL_ROWS); const i = all.indexOf(PL_ALIAS[a] || a); return i < 0 ? 999 : i; };
+  // 元帳の行。資産・費用は借方がプラス、負債・収益は貸方がプラス
+  function ledgerRows(y, acc, R) {
+    const debitSide = ASSET_ACCS.includes(acc) || !(LIAB_ACCS.includes(acc) || REVENUE_ACCS.includes(acc));
+    const realOpen = acc === '事業主貸' || acc === '事業主借' ? 0 : (R.bs.open[acc] || 0);
+    let bal = debitSide ? realOpen : -realOpen;
+    const rows = realOpen ? [{ date: `${y}-01-01`, other: '', memo: '前期繰越', dr: 0, cr: 0, bal }] : [];
+    R.J.filter((j) => j.dr === acc || j.cr === acc).forEach((j) => {
+      const dr = j.dr === acc ? j.amount : 0, cr = j.cr === acc ? j.amount : 0;
+      bal += debitSide ? dr - cr : cr - dr;
+      rows.push({ date: j.date, other: j.dr === acc ? j.cr : j.dr, memo: j.memo, dr, cr, bal });
+    });
+    return rows;
+  }
+  function ledgerTable(y, acc, R) {
+    const rows = ledgerRows(y, acc, R);
+    return `<table class="journal-table">
+      <thead><tr><th>日付</th><th>相手科目</th><th>摘要</th><th class="num">借方</th><th class="num">貸方</th><th class="num">残高</th></tr></thead>
+      <tbody>${rows.map((r) => `<tr><td>${r.date.slice(5).replace('-', '/')}</td><td>${esc(r.other)}</td><td class="muted">${esc(r.memo)}</td><td class="num">${r.dr ? yen(r.dr) : ''}</td><td class="num">${r.cr ? yen(r.cr) : ''}</td><td class="num">${yen(r.bal)}</td></tr>`).join('')}</tbody>
+    </table>`;
+  }
+  async function copyText(t) {
+    try { await navigator.clipboard.writeText(t); toast(`コピーしました：${t}`); }
+    catch (e) {
+      const ta = document.createElement('textarea'); ta.value = t; document.body.appendChild(ta); ta.select();
+      try { document.execCommand('copy'); toast(`コピーしました：${t}`); } catch (e2) { toast('コピーできませんでした', true); }
+      ta.remove();
+    }
+  }
+  function downloadCsv(name, rows) {
+    const cell = (v) => { const t = String(v ?? ''); return /[",\n]/.test(t) ? `"${t.replace(/"/g, '""')}"` : t; };
+    const csv = '\ufeff' + rows.map((r) => r.map(cell).join(',')).join('\r\n');
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(new Blob([csv], { type: 'text/csv' }));
+    a.download = name;
     document.body.appendChild(a); a.click(); a.remove();
     setTimeout(() => URL.revokeObjectURL(a.href), 1000);
   }

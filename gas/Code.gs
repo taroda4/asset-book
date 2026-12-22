@@ -441,8 +441,9 @@ function upsertPl_(payload) {
 function saveSettings_(list) {
   const rows = readTable_('settings');
   (list || []).forEach(function (x) {
-    if (SETTING_KEYS.indexOf(x.key) < 0) return;
-    const v = String(x.value || '').trim();
+    // 確定申告の設定は年ごとに tax.2026 のようなキーで保存する
+    if (SETTING_KEYS.indexOf(x.key) < 0 && !/^tax\.\d{4}$/.test(String(x.key))) return;
+    const v = String(x.value || '').trim().slice(0, 40000);
     const i = rows.findIndex(function (r) { return r.key === x.key; });
     if (i >= 0) rows[i].value = v; else rows.push({ key: x.key, value: v });
   });

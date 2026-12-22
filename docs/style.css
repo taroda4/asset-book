@@ -314,3 +314,19 @@ details summary { cursor: pointer; font-weight: 600; font-size: 14px; }
   .csv-table td.csv-pick:empty { display: none; }
   .csv-table select, .csv-table input { min-width: 0; width: 100%; }
 }
+
+/* 確定申告 */
+.tax-table td { vertical-align: middle; }
+.tax-table tr.strong td, .bs-table tr.strong td { font-weight: 700; }
+.tax-table tr.group td { font-weight: 600; color: var(--text-2); padding-top: 14px; }
+.copy-cell { width: 1%; white-space: nowrap; text-align: right; }
+.copy-btn { font: inherit; font-size: 12px; padding: 3px 10px; border-radius: 999px; border: 1px solid var(--border); background: transparent; color: var(--text); cursor: pointer; white-space: nowrap; }
+.copy-btn:hover { background: var(--grid); }
+.inline-form { display: grid; gap: 8px; margin-bottom: 12px; }
+.check-list { display: grid; gap: 6px; margin-bottom: 8px; }
+.check-row { display: grid; grid-template-columns: auto 1fr auto; gap: 8px; align-items: center; font-size: 14px; }
+.check-row input { width: auto; }
+.journal-table { font-size: 13px; }
+.journal-table td { white-space: nowrap; }
+.journal-table td.muted { white-space: normal; min-width: 220px; }
+.neg-text { color: var(--down); font-weight: 600; }

@@ -103,16 +103,26 @@
   const newId = () => (crypto.randomUUID ? crypto.randomUUID() : String(Math.random()) + Date.now()).replace(/[^0-9a-z]/gi, '').slice(0, 10);
   const bySort = (a, b) => (a.sortOrder || 0) - (b.sortOrder || 0) || a.name.localeCompare(b.name, 'ja');
 
+  // 入力画面（dialog）が開いている間は、その中に置かないとメッセージが裏に隠れて見えない
+  function toFront(el) {
+    const dlg = $('#edit-dialog');
+    const host = dlg.open ? dlg : document.body;
+    if (el.parentNode !== host) host.appendChild(el);
+  }
+  $('#edit-dialog').addEventListener('close', () => { toFront($('#toast')); toFront($('#busy')); });
+
   function toast(msg, isError) {
     const el = $('#toast');
+    toFront(el);
     el.textContent = msg;
     el.className = 'toast' + (isError ? ' error' : '');
     el.hidden = false;
     clearTimeout(toast._t);
-    toast._t = setTimeout(() => { el.hidden = true; }, isError ? 5000 : 2500);
+    toast._t = setTimeout(() => { el.hidden = true; }, isError ? 7000 : 2500);
   }
   function busy(on, text) {
     $('#busy-text').textContent = text || '読み込み中…';
+    toFront($('#busy'));
     $('#busy').hidden = !on;
   }
 
@@ -215,7 +225,7 @@
   };
 
   async function run(action, payload, busyText, okText) {
-    if (state.inFlight) return false; // 保存中の二重送信を防ぐ
+    if (state.inFlight) { toast('前の処理が終わっていません。少し待ってからもう一度押してください', true); return false; } // 二重送信を防ぐ
     state.inFlight = true;
     busy(true, busyText);
     try {
@@ -2311,7 +2321,7 @@
     });
   }
   function textOk(day, texts) {
-    if (day && !(/^\d{1,2}$/.test(day) && Number(day) >= 1 && Number(day) <= 31)) { toast('日は 1〜31 の数字で入力してください', true); return false; }
+    if (day && !(/^\d{1,2}$/.test(day) && Number(day) >= 1 && Number(day) <= 31)) { toast('引き落とし日・支払日は 1〜31 の数字だけで入力してください', true); return false; }
     if (texts.some(hasCardNo)) { toast('カード番号の全桁は保存できません。下4桁だけにしてください', true); return false; }
     return true;
   }
@@ -2482,16 +2492,17 @@
     const isNew = !c;
     c = c || { name: '', kind: 'credit', accountId: '', payDay: '', annualFee: null, reward: '', last4: '', expiryMonth: '', lostPhone: '', email: '', note: '', active: true };
     const banks = state.data.accounts.filter((a) => a.type === 'bank' && (a.active || a.id === c.accountId));
+    // 欄の名前や説明が「カード番号」「有効期限」だと、Chrome が支払い用のカード自動入力を出してしまうので避けている
     openDialog(`
       <h2>${isNew ? 'カードを追加' : 'カードを編集'}</h2>
       <div class="form-grid">
-        <label>カードの名前<input type="text" name="name" required autocomplete="off" value="${esc(c.name)}"></label>
+        <label>名前（例：エポス、楽天）<input type="text" name="title" required autocomplete="off" value="${esc(c.name)}"></label>
         <label>種類<select name="kind">${Object.entries(CARD_KINDS).map(([k, v]) => `<option value="${k}" ${k === c.kind ? 'selected' : ''}>${v.label}</option>`).join('')}</select></label>
         <label>引き落とし銀行（プリペイドなどは未設定でOK）<select name="accountId"><option value="">（未設定）</option>${banks.map((a) => `<option value="${a.id}" ${a.id === c.accountId ? 'selected' : ''}>${esc(a.name)}</option>`).join('')}</select></label>
         <label>引き落とし日（1〜31、任意。31は月末）<input type="text" inputmode="numeric" maxlength="2" name="payDay" value="${esc(c.payDay)}"></label>
-        <label>貯まるポイント（例：楽天ポイント 1%）<input type="text" name="reward" value="${esc(c.reward)}"></label>
-        <label>カード番号の下4桁だけ（任意）<input type="text" inputmode="numeric" maxlength="4" autocomplete="off" name="last4" value="${esc(c.last4)}"></label>
-        <label>有効期限（任意）<input type="month" name="expiryMonth" value="${esc(c.expiryMonth)}"></label>
+        <label>貯まるポイント（例：楽天ポイント 1%）<input type="text" autocomplete="off" name="reward" value="${esc(c.reward)}"></label>
+        <label>番号の下4桁だけ（任意）<input type="text" inputmode="numeric" maxlength="4" autocomplete="off" name="tail" value="${esc(c.last4)}"></label>
+        <label>いつまで使えるか（任意）<input type="month" autocomplete="off" name="until" value="${esc(c.expiryMonth)}"></label>
         <label>年会費（円・任意）<input type="text" inputmode="numeric" class="money" name="annualFee" value="${c.annualFee != null ? num(c.annualFee) : ''}"></label>
         <label>紛失時の電話番号（任意）<input type="text" inputmode="tel" autocomplete="off" name="lostPhone" value="${esc(c.lostPhone)}"></label>
         <label>登録メール（任意）<input type="text" inputmode="email" autocomplete="off" name="email" value="${esc(c.email)}"></label>
@@ -2505,12 +2516,12 @@
       const annualFee = parseMoney(fd.get('annualFee'));
       if (Number.isNaN(annualFee)) { toast('年会費は数字で入力してください', true); return false; }
       const item = {
-        id: c.id || newId(), name: t('name'), kind: t('kind'), accountId: t('accountId'), payDay: toDay(t('payDay')), annualFee, reward: t('reward'),
-        last4: toHalf(t('last4')), expiryMonth: t('expiryMonth'), lostPhone: t('lostPhone'), email: t('email'), note: t('note'),
+        id: c.id || newId(), name: t('title'), kind: t('kind'), accountId: t('accountId'), payDay: toDay(t('payDay')), annualFee, reward: t('reward'),
+        last4: toHalf(t('tail')), expiryMonth: t('until'), lostPhone: t('lostPhone'), email: t('email'), note: t('note'),
         active: fd.get('active') === 'on', sortOrder: c.sortOrder || nextSort(state.data.cards),
       };
       if (!item.name) { toast('カードの名前を入力してください', true); return false; }
-      if (item.last4 && !/^\d{4}$/.test(item.last4)) { toast('カード番号は下4桁の数字だけにしてください', true); return false; }
+      if (item.last4 && !/^\d{4}$/.test(item.last4)) { toast('「番号の下4桁」は数字4つで入力してください', true); return false; }
       if (!textOk(item.payDay, [item.name, item.reward, item.lostPhone, item.email, item.note])) return false;
       const ok = await run('saveCards', { cards: [item] }, '保存中…', '保存しました');
       if (ok) refreshView();

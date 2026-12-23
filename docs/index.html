@@ -1,6 +1,7 @@
 <!DOCTYPE html>
 <html lang="ja">
 <head>
+  <!-- 画面を更新するときは、下の ?v= と「画面の版」の数字を1つ増やす（古い画面がブラウザに残るのを防ぐ） -->
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="robots" content="noindex, nofollow">
@@ -12,7 +13,7 @@
   <link rel="apple-touch-icon" href="icons/icon-180.png">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-title" content="マイ資産帳">
-  <link rel="stylesheet" href="style.css">
+  <link rel="stylesheet" href="style.css?v=3">
 </head>
 <body>
   <header class="topbar">
@@ -45,6 +46,7 @@
       <button type="button" class="mi sub" id="drawer-lock">🔒 ロックする</button>
       <button type="button" class="mi sub" id="drawer-logout">↩ ログアウト</button>
     </div>
+    <p class="muted" style="margin:12px" id="app-version">画面の版：3</p>
   </nav>
 
   <div id="demo-banner" class="demo-banner" hidden>
@@ -93,8 +95,8 @@
   <div id="busy" class="busy" hidden><div class="spinner" aria-hidden="true"></div><span id="busy-text">読み込み中…</span></div>
   <div id="toast" class="toast" role="status" aria-live="polite" hidden></div>
 
-  <script src="config.js"></script>
+  <script src="config.js?v=3"></script>
   <script src="vendor/chart.umd.min.js"></script>
-  <script src="app.js"></script>
+  <script src="app.js?v=3"></script>
 </body>
 </html>

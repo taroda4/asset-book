@@ -11,7 +11,7 @@
 
 // ===== シートの定義 =====
 const SHEETS = {
-  accounts: ['id', 'name', 'type', 'institution', 'sortOrder', 'active', 'note'],
+  accounts: ['id', 'name', 'type', 'institution', 'sortOrder', 'active', 'note', 'branchName', 'branchNo', 'accountKind', 'accountNo'],
   balances: ['month', 'accountId', 'amount', 'updatedAt', 'cost', 'quantity'],
   points: ['id', 'name', 'kind', 'rate', 'includeInTotal', 'sortOrder', 'active'],
   pointBalances: ['month', 'pointId', 'amount', 'expiry', 'expiryAmount', 'updatedAt'],
@@ -19,7 +19,10 @@ const SHEETS = {
   categories: ['id', 'name', 'section', 'budget', 'sortOrder', 'active', 'link', 'note'],
   plEntries: ['month', 'categoryId', 'amount', 'updatedAt'],
   plBudgets: ['month', 'categoryId', 'amount', 'updatedAt'],
-  recurring: ['id', 'name', 'amount', 'cycle', 'startMonth', 'categoryId', 'sortOrder', 'active', 'note'],
+  recurring: ['id', 'name', 'amount', 'cycle', 'startMonth', 'categoryId', 'sortOrder', 'active', 'note', 'email', 'payFrom', 'payDay'],
+  // 契約（カード・電子マネーと、チャージのルート）。カード番号の全桁・暗証番号は保存しない
+  cards: ['id', 'name', 'kind', 'accountId', 'payDay', 'annualFee', 'reward', 'last4', 'expiryMonth', 'lostPhone', 'email', 'note', 'sortOrder', 'active'],
+  charges: ['id', 'fromKey', 'toId', 'toName', 'point', 'reward', 'note', 'sortOrder'],
   // 事業の帳簿
   bizEntries: ['id', 'date', 'kind', 'title', 'account', 'amount', 'ratio', 'payment', 'source', 'student', 'memo', 'groupId', 'updatedAt'],
   bizPresets: ['id', 'name', 'kind', 'account', 'ratio', 'payment', 'sortOrder', 'active'],
@@ -28,8 +31,8 @@ const SHEETS = {
   csvMap: ['key', 'accountId'],
 };
 
-const NUMBER_FIELDS = ['amount', 'sortOrder', 'rate', 'expiryAmount', 'budget', 'ratio', 'cycle', 'cost', 'quantity'];
-const MONTH_FIELDS = ['month', 'startMonth'];
+const NUMBER_FIELDS = ['amount', 'sortOrder', 'rate', 'expiryAmount', 'budget', 'ratio', 'cycle', 'cost', 'quantity', 'annualFee'];
+const MONTH_FIELDS = ['month', 'startMonth', 'expiryMonth'];
 const PL_SECTIONS = ['income', 'fixed', 'variable', 'invest'];
 const BIZ_KINDS = ['income', 'expense'];
 const SETTING_KEYS = ['incomeAccountName'];
@@ -62,6 +65,7 @@ const PIN_IDLE_SEC = 600;   // 10分間操作がなければロック
 const PIN_MAX_FAILS = 5;    // 5回続けて間違えたら
 const PIN_LOCK_SEC = 900;   // 15分間ロック
 const POINT_KINDS = ['point', 'mile'];
+const CARD_KINDS = ['credit', 'debit', 'prepaid', 'emoney'];
 
 const DEFAULT_POINTS = [
   ['楽天ポイント', 'point'],
@@ -268,6 +272,19 @@ function handle_(action, payload) {
       return withLock_(function () { upsert_('recurring', payload.recurring, sanitizeRecurring_); });
     case 'deleteRecurring':
       return withLock_(function () { writeTable_('recurring', readTable_('recurring').filter(function (r) { return r.id !== String(payload.id); })); });
+    // ----- 契約 -----
+    case 'saveCards':
+      return withLock_(function () { upsert_('cards', payload.cards, sanitizeCard_); });
+    case 'deleteCard':
+      return withLock_(function () {
+        const id = String(payload.id || '');
+        writeTable_('charges', readTable_('charges').filter(function (r) { return r.fromKey !== 'card:' + id; }));
+        writeTable_('cards', readTable_('cards').filter(function (r) { return r.id !== id; }));
+      });
+    case 'saveCharges':
+      return withLock_(function () { upsert_('charges', payload.charges, sanitizeCharge_); });
+    case 'deleteCharge':
+      return withLock_(function () { writeTable_('charges', readTable_('charges').filter(function (r) { return r.id !== String(payload.id); })); });
     case 'upsertPl':
       withLock_(function () { upsertPl_(payload); }, true);
       return { saved: true };
@@ -351,6 +368,8 @@ function getAll_() {
     plEntries: readTable_('plEntries'),
     plBudgets: readTable_('plBudgets'),
     recurring: readTable_('recurring'),
+    cards: readTable_('cards'),
+    charges: readTable_('charges'),
     bizEntries: readTable_('bizEntries'),
     bizPresets: readTable_('bizPresets'),
     settings: readTable_('settings'),
@@ -380,8 +399,61 @@ function sanitizeRecurring_(r) {
     cycle: cycle >= 1 && cycle <= 12 ? cycle : 1,
     startMonth: r.startMonth ? checkMonth_(r.startMonth) : '',
     categoryId: String(r.categoryId || ''), sortOrder: Number(r.sortOrder) || 0,
-    active: r.active !== false, note: String(r.note || ''),
+    active: r.active !== false, note: noCardNo_(r.note),
+    email: String(r.email || '').trim(), payFrom: checkKey_(r.payFrom), payDay: checkDay_(r.payDay),
   };
+}
+
+function sanitizeCard_(c) {
+  const name = noCardNo_(c.name);
+  if (!name) throw new Error('カードの名前を入力してください。');
+  if (CARD_KINDS.indexOf(c.kind) < 0) throw new Error('カードの種類が正しくありません。');
+  const last4 = String(c.last4 || '').trim();
+  if (last4 && !/^\d{4}$/.test(last4)) throw new Error('カード番号は下4桁だけを入力してください。');
+  return {
+    id: c.id ? String(c.id) : newId_(), name: name, kind: c.kind, accountId: String(c.accountId || ''),
+    payDay: checkDay_(c.payDay), annualFee: toNumber_(c.annualFee), reward: noCardNo_(c.reward), last4: last4,
+    expiryMonth: c.expiryMonth ? checkMonth_(c.expiryMonth) : '', lostPhone: noCardNo_(c.lostPhone),
+    email: String(c.email || '').trim(), note: noCardNo_(c.note),
+    sortOrder: Number(c.sortOrder) || 0, active: c.active !== false,
+  };
+}
+
+function sanitizeCharge_(c) {
+  const toName = noCardNo_(c.toName);
+  const fromKey = checkKey_(c.fromKey);
+  if (!fromKey) throw new Error('チャージ元を選んでください。');
+  if (!toName) throw new Error('チャージ先を入力してください。');
+  return {
+    id: c.id ? String(c.id) : newId_(), fromKey: fromKey, toId: String(c.toId || ''), toName: toName,
+    point: noCardNo_(c.point), reward: noCardNo_(c.reward), note: noCardNo_(c.note), sortOrder: Number(c.sortOrder) || 0,
+  };
+}
+
+// 支払い元は「card:ID」か「account:ID」の形
+function checkKey_(v) {
+  const s = String(v || '');
+  if (s && !/^(card|account):[0-9A-Za-z]+$/.test(s)) throw new Error('支払い元の形式が正しくありません。');
+  return s;
+}
+
+// 1〜31（31 は月末として扱う）
+function checkDay_(v) {
+  const s = String(v || '').trim();
+  if (s && !(/^\d{1,2}$/.test(s) && Number(s) >= 1 && Number(s) <= 31)) throw new Error('日は 1〜31 の数字で入力してください。');
+  return s;
+}
+
+// カード番号の全桁らしい数字が入っていたら保存しない
+function noCardNo_(v) {
+  const s = String(v || '').trim();
+  const hits = s.normalize('NFKC').match(/\d(?:[ \-]?\d){13,15}/g) || [];
+  hits.forEach(function (h) {
+    const d = h.replace(/\D/g, '').split('').reverse().map(Number);
+    const sum = d.reduce(function (t, n, i) { const x = i % 2 ? n * 2 : n; return t + (x > 9 ? x - 9 : x); }, 0);
+    if (sum % 10 === 0) throw new Error('カード番号の全桁は保存できません。下4桁だけにしてください。');
+  });
+  return s;
 }
 
 function ratio_(v) {
@@ -473,6 +545,10 @@ function sanitizeAccount_(a) {
     sortOrder: Number(a.sortOrder) || 0,
     active: a.active !== false,
     note: String(a.note || ''),
+    branchName: String(a.branchName || '').trim(),
+    branchNo: String(a.branchNo || '').trim(),
+    accountKind: String(a.accountKind || '').trim(),
+    accountNo: String(a.accountNo || '').trim(),
   };
 }
 

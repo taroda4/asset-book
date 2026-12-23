@@ -62,7 +62,7 @@
     personal: { contra: '事業主貸' },
     bizbank: { label: '事業用の口座', contra: '普通預金' },
   };
-  const emptyData = () => ({ accounts: [], balances: [], points: [], pointBalances: [], categories: [], plEntries: [], plBudgets: [], recurring: [], bizEntries: [], bizPresets: [], settings: [], csvMap: [] });
+  const emptyData = () => ({ accounts: [], balances: [], points: [], pointBalances: [], categories: [], plEntries: [], plBudgets: [], recurring: [], cards: [], charges: [], bizEntries: [], bizPresets: [], settings: [], csvMap: [] });
 
   // ===== 状態 =====
   const state = {
@@ -251,6 +251,9 @@
       plEntries: d.plEntries || [],
       plBudgets: d.plBudgets || [],
       recurring: (d.recurring || []).slice().sort(bySort),
+      cards: (d.cards || []).slice().sort(bySort),
+      charges: (d.charges || []).slice().sort((a, b) => (a.sortOrder || 0) - (b.sortOrder || 0)),
+      gasOld: !d.cards, // GAS がまだ古い（契約の保存に対応していない）
       bizEntries: (d.bizEntries || []).slice(),
       bizPresets: (d.bizPresets || []).slice().sort(bySort),
       settings: d.settings || [],
@@ -380,7 +383,7 @@
   function route() {
     const [view, sub] = (location.hash || '#home').slice(1).split('/');
     state.settingsSection = view === 'settings' ? sub || null : null;
-    const valid = ['home', 'input', 'pl', 'biz', 'tax', 'settings'].includes(view) ? view : 'home';
+    const valid = ['home', 'input', 'pl', 'biz', 'tax', 'contracts', 'settings'].includes(view) ? view : 'home';
     document.querySelectorAll('.view').forEach((v) => { v.hidden = v.id !== 'view-' + valid; });
     document.querySelectorAll('#tabs a, #drawer a').forEach((a) => { const on = a.dataset.view === valid; a.classList.toggle('active', on); if (on) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current'); });
     if (valid === 'home') renderHome();
@@ -388,6 +391,7 @@
     if (valid === 'pl') renderPl();
     if (valid === 'biz') renderBiz();
     if (valid === 'tax') renderTax();
+    if (valid === 'contracts') { state.contractTab = CONTRACT_TABS.some((t) => t.id === sub) ? sub : 'links'; renderContracts(); }
     if (valid === 'settings') renderSettings();
     window.scrollTo(0, 0);
   }
@@ -2290,6 +2294,271 @@
   }
 
   // ===== 設定 =====
+  // ===== 契約（銀行・カード・サブスク・チャージのつながり） =====
+  const CONTRACT_TABS = [{ id: 'links', label: 'つながり' }, { id: 'cards', label: 'カード' }, { id: 'subs', label: 'サブスク' }, { id: 'banks', label: '口座' }];
+  const CARD_KINDS = { credit: { label: 'クレジットカード', icon: '💳' }, debit: { label: 'デビットカード', icon: '💳' }, prepaid: { label: 'プリペイドカード', icon: '👛' }, emoney: { label: '電子マネー・スマホ決済', icon: '📱' } };
+  const cardKind = (c) => CARD_KINDS[c.kind] || CARD_KINDS.credit;
+  const refreshView = () => (location.hash.startsWith('#contracts') ? renderContracts() : renderSettings());
+  const toHalf = (v) => String(v ?? '').normalize('NFKC').trim();
+  const toDay = (v) => toHalf(v).replace(/日$/, '');
+  const dayLabel = (d) => (Number(d) === 31 ? '月末' : `${Number(d)}日`);
+
+  // カード番号の全桁らしい数字（14〜16桁で、カード番号の検算に合うもの）
+  function hasCardNo(text) {
+    return (toHalf(text).match(/\d(?:[ -]?\d){13,15}/g) || []).some((h) => {
+      const d = h.replace(/\D/g, '').split('').reverse().map(Number);
+      return d.reduce((t, n, i) => { const x = i % 2 ? n * 2 : n; return t + (x > 9 ? x - 9 : x); }, 0) % 10 === 0;
+    });
+  }
+  function textOk(day, texts) {
+    if (day && !(/^\d{1,2}$/.test(day) && Number(day) >= 1 && Number(day) <= 31)) { toast('日は 1〜31 の数字で入力してください', true); return false; }
+    if (texts.some(hasCardNo)) { toast('カード番号の全桁は保存できません。下4桁だけにしてください', true); return false; }
+    return true;
+  }
+
+  // GAS が古いままだと新しい欄は黙って捨てられるので、入力があれば止める
+  function gasReady(values) {
+    if (!state.data.gasOld || !values.some(Boolean)) return true;
+    toast('新しい欄を保存するには、先に GAS の更新が必要です', true);
+    return false;
+  }
+
+  // 支払い元（card:ID / account:ID）から相手を探す。削除済みなら null
+  function payer(key) {
+    const [kind, id] = String(key || '').split(':');
+    const x = kind === 'card' ? state.data.cards.find((c) => c.id === id) : kind === 'account' ? state.data.accounts.find((a) => a.id === id) : null;
+    return x ? { kind, id, name: x.name } : null;
+  }
+  const bankOf = (c) => state.data.accounts.find((a) => a.id === c.accountId) || null;
+  function payOptions(selected) {
+    const opt = (key, x) => `<option value="${key}" ${key === selected ? 'selected' : ''}>${esc(x.name)}</option>`;
+    const keep = (key, x) => x.active || key === selected;
+    const cards = state.data.cards.filter((c) => keep('card:' + c.id, c)).map((c) => opt('card:' + c.id, c)).join('');
+    const accs = state.data.accounts.filter((a) => ['bank', 'emoney'].includes(a.type) && keep('account:' + a.id, a)).map((a) => opt('account:' + a.id, a)).join('');
+    return `<option value="">（未設定）</option>${cards ? `<optgroup label="カード・電子マネー">${cards}</optgroup>` : ''}${accs ? `<optgroup label="口座">${accs}</optgroup>` : ''}`;
+  }
+  const chargeToCard = (g) => state.data.cards.find((c) => c.id === g.toId);
+  const chargeTo = (g) => (chargeToCard(g) || { name: g.toName }).name;
+  const gain = (g) => [g.point, g.reward].filter(Boolean).join(' ') || 'ポイントの記録なし';
+
+  const perYear = (r) => ((r.amount || 0) * 12) / Math.max(1, Number(r.cycle) || 1);
+  const perMonth = (list) => list.reduce((t, r) => t + perYear(r), 0) / 12;
+  const cycleLabel = (r) => (Number(r.cycle) === 12 ? '年1回' : Number(r.cycle) > 1 ? `${r.cycle}か月ごと` : '毎月');
+  // 次の支払日（日が未入力なら「◯月」まで。毎月払いで日が無ければ空）
+  function nextPay(r) {
+    const day = Number(r.payDay) || 0;
+    if (!day && !(Number(r.cycle) > 1 && r.startMonth)) return '';
+    const today = new Date().getDate();
+    for (let k = 0; k <= 12; k++) {
+      const m = addMonths(thisMonth(), k);
+      if (!recurringApplies(r, m)) continue;
+      const [y, mo] = m.split('-').map(Number);
+      if (!day) return `次回 ${y}年${mo}月`;
+      const d = Math.min(day, new Date(y, mo, 0).getDate());
+      if (k === 0 && d < today) continue;
+      return `次回 ${y}/${mo}/${d}`;
+    }
+    return '';
+  }
+
+  function renderContracts() {
+    const root = $('#view-contracts');
+    const tab = state.contractTab;
+    const subs = state.data.recurring.filter((r) => r.active);
+    const fees = state.data.cards.filter((c) => c.active).reduce((t, c) => t + (c.annualFee || 0), 0);
+    const body = { links: linksTab, cards: cardsTab, subs: subsTab, banks: banksTab }[tab]();
+    root.innerHTML = `
+      <h1 class="page-title">契約</h1>
+      ${state.data.gasOld ? '<div class="notice">⚠ この画面を使うには、GAS（Apps Script）のプログラムの更新が必要です。更新するまでは入力しても保存されません。</div>' : ''}
+      <div class="mini-stats card">
+        <div><small>定期支払い（月平均）</small><b>${yen(perMonth(subs))}</b></div>
+        <div><small>定期支払い（年間）</small><b>${yen(perMonth(subs) * 12)}</b></div>
+        <div><small>カード年会費（年間）</small><b>${yen(fees)}</b></div>
+      </div>
+      <nav class="ct-tabs" aria-label="契約の表示">${CONTRACT_TABS.map((t) => `<a href="#contracts/${t.id}" class="${t.id === tab ? 'on' : ''}" ${t.id === tab ? 'aria-current="page"' : ''}>${t.label}</a>`).join('')}</nav>
+      ${body}`;
+    const byId = (list, id) => list.find((x) => x.id === id);
+    const act = {
+      card: (id) => editCard(byId(state.data.cards, id)), sub: (id) => editRecurring(byId(state.data.recurring, id)),
+      acc: (id) => editAccount(byId(state.data.accounts, id)), charge: (id) => editCharge(byId(state.data.charges, id)),
+      newcard: () => editCard(null), newsub: () => editRecurring(null), newacc: () => editAccount(null), newcharge: (key) => editCharge(null, key),
+      show: (id, b) => { const el = root.querySelector(`[data-no="${id}"]`); const hide = el.dataset.open === '1'; el.dataset.open = hide ? '' : '1'; el.textContent = hide ? maskNo(byId(state.data.accounts, id).accountNo) : byId(state.data.accounts, id).accountNo; b.textContent = hide ? '表示' : '隠す'; },
+      copy: (id) => copyText(byId(state.data.accounts, id).accountNo),
+    };
+    root.querySelectorAll('[data-act]').forEach((b) => b.addEventListener('click', () => {
+      const [k, ...rest] = b.dataset.act.split('/');
+      if (state.data.gasOld && !['show', 'copy'].includes(k)) { toast('先に GAS の更新が必要です', true); return; }
+      act[k](rest.join('/'), b);
+    }));
+  }
+  const maskNo = (no) => '•'.repeat(Math.max(0, no.length - 3)) + (no.length > 3 ? no.slice(-3) : '•••');
+  const node = (cls, act, icon, name, sub, amt) => `<button type="button" class="ct-node ${cls}" data-act="${act}"><span aria-hidden="true">${icon}</span><span class="grow">${esc(name)}${sub ? `<small>${esc(sub)}</small>` : ''}</span>${amt ? `<span class="amt">${amt}</span>` : ''}</button>`;
+
+  const subNode = (r) => node('leaf', 'sub/' + r.id, '🔁', r.name, [cycleLabel(r), nextPay(r)].filter(Boolean).join('・'), yen(r.amount));
+  const chargeNode = (g) => node('leaf', 'charge/' + g.id, '⚡', `${chargeTo(g)} へチャージ`, [gain(g), g.note].filter(Boolean).join('・'));
+  const subsBy = (key) => state.data.recurring.filter((r) => r.active && r.payFrom === key);
+  const chargesBy = (key) => state.data.charges.filter((g) => g.fromKey === key);
+  function cardNode(c) {
+    const key = 'card:' + c.id, list = subsBy(key);
+    const from = state.data.charges.filter((g) => g.toId === c.id && payer(g.fromKey));
+    const inner = from.map((g) => node('leaf', 'charge/' + g.id, '⚡', `${payer(g.fromKey).name} からチャージ`, [gain(g), g.note].filter(Boolean).join('・'))).join('') + list.map(subNode).join('') + chargesBy(key).map(chargeNode).join('');
+    return node('mid', 'card/' + c.id, cardKind(c).icon, c.name, [c.payDay && c.accountId ? `引き落とし ${dayLabel(c.payDay)}` : '', c.reward, c.note].filter(Boolean).join('・'), list.length ? `月 ${yen(perMonth(list))}` : '')
+      + (inner ? `<div class="ct-branch">${inner}</div>` : '');
+  }
+
+  function linksTab() {
+    const cards = state.data.cards.filter((c) => c.active);
+    const blocks = state.data.accounts.map((a) => {
+      const key = 'account:' + a.id;
+      const cs = cards.filter((c) => c.accountId === a.id), direct = subsBy(key), ch = chargesBy(key);
+      if (!cs.length && !direct.length && !ch.length) return '';
+      const all = direct.concat(...cs.map((c) => subsBy('card:' + c.id)));
+      return `<div class="card">${node('top', 'acc/' + a.id, '🏦', a.name, '', all.length ? `月 ${yen(perMonth(all))}` : '')}
+        <div class="ct-branch">${cs.map(cardNode).join('')}${direct.map(subNode).join('')}${ch.map(chargeNode).join('')}</div></div>`;
+    }).join('');
+    const loose = cards.filter((c) => !bankOf(c));
+    const charged = loose.filter((c) => ['prepaid', 'emoney'].includes(c.kind)), unset = loose.filter((c) => !charged.includes(c));
+    const activeKeys = new Set(cards.map((c) => 'card:' + c.id));
+    const noPay = state.data.recurring.filter((r) => { const p = payer(r.payFrom); return r.active && (!p || (p.kind === 'card' && !activeKeys.has(r.payFrom))); });
+    const group = (title, html, note) => (html ? `<div class="card"><h2>${title}</h2>${note ? `<p class="muted" style="margin:0 0 8px">${note}</p>` : ''}${html}</div>` : '');
+    const html = blocks
+      + group('チャージして使うもの', charged.map(cardNode).join(''))
+      + group('引き落とし銀行が未設定のカード', unset.map(cardNode).join(''), 'タップして銀行を選ぶと、上につながって表示されます。')
+      + group('支払い方法が未設定、または使っていないカードの定期支払い', noPay.map(subNode).join(''), 'タップしてカードか口座を選んでください。');
+    return `${html || '<div class="card empty"><p>まだ登録がありません。「カード」から登録してください。</p></div>'}
+      <p class="muted">銀行 → カード → サブスク・チャージ先 の順に並んでいます。金額は登録した定期支払いの月平均で、普段の買い物、カードの年会費、プリペイドで払っている分は含みません。</p>`;
+  }
+
+  function cardsTab() {
+    const soon = (c) => { if (!c.expiryMonth) return ''; const k = monthDiff(thisMonth(), c.expiryMonth); return k < 0 ? ' <span class="badge critical">期限切れ</span>' : k <= 3 ? ' <span class="badge warning">⚠ 期限が近い</span>' : ''; };
+    const rows = state.data.cards.map((c) => {
+      const bank = bankOf(c), key = 'card:' + c.id;
+      const from = state.data.charges.filter((g) => g.toId === c.id && payer(g.fromKey));
+      const line = (k, v) => (v ? `<tr><td class="muted">${k}</td><td>${v}</td></tr>` : '');
+      return `<div class="card ${c.active ? '' : 'inactive'}">
+        <h2><span>${cardKind(c).icon} ${esc(c.name)}${c.active ? '' : ' <span class="badge neutral">使っていない</span>'}${soon(c)}</span><button type="button" class="btn small" data-act="card/${c.id}">編集</button></h2>
+        <table><tbody>
+          ${line('種類', cardKind(c).label)}
+          ${line('引き落とし銀行', bank ? `${esc(bank.name)}${c.payDay ? `（${dayLabel(c.payDay)}）` : ''}` : ['credit', 'debit'].includes(c.kind) ? '未設定' : '')}
+          ${line('貯まるポイント', esc(c.reward))}
+          ${line('下4桁・期限', [c.last4 && '•••• ' + esc(c.last4), c.expiryMonth && monthLabel(c.expiryMonth)].filter(Boolean).join('／'))}
+          ${line('年会費', c.annualFee ? yen(c.annualFee) : '')}
+          ${line('紛失時の電話', c.lostPhone ? `<a href="tel:${esc(toHalf(c.lostPhone).replace(/[^\d+]/g, ''))}">${esc(c.lostPhone)}</a>` : '')}
+          ${line('登録メール', esc(c.email))}
+          ${line('メモ', esc(c.note))}
+        </tbody></table>
+        ${from.length ? `<h3>チャージ元</h3>${from.map((g) => node('leaf', 'charge/' + g.id, '⚡', payer(g.fromKey).name, [gain(g), g.note].filter(Boolean).join('・'))).join('')}` : ''}
+        <h3>チャージ先と貯まるポイント</h3>${chargesBy(key).map((g) => node('leaf', 'charge/' + g.id, '⚡', chargeTo(g), [gain(g), g.note].filter(Boolean).join('・'))).join('')}
+        <button type="button" class="btn small" data-act="newcharge/${key}">＋ チャージ先を追加</button>
+      </div>`;
+    }).join('');
+    return `<div class="sec-actions"><button class="btn primary" data-act="newcard">＋ カードを追加</button></div>${rows || '<div class="card empty"><p>カードがまだありません。</p></div>'}`;
+  }
+
+  function subsTab() {
+    const rows = state.data.recurring.map((r) => {
+      const p = payer(r.payFrom);
+      return `<div class="list-row ${r.active ? '' : 'inactive'}"><div class="grow"><strong>${esc(r.name)}</strong>${r.active ? '' : ' <span class="badge neutral">停止中</span>'}<br>
+        <span class="muted">${[`${yen(r.amount)}・${cycleLabel(r)}`, nextPay(r), p ? esc(p.name) : '支払い方法が未設定', esc(r.email), esc(r.note)].filter(Boolean).join('<br>')}</span></div>
+        <button type="button" class="btn small" data-act="sub/${r.id}">編集</button></div>`;
+    }).join('');
+    return `<div class="sec-actions"><button class="btn primary" data-act="newsub">＋ サブスクを追加</button></div>
+      <div class="card">${rows || '<p class="muted">まだありません。</p>'}</div>
+      <p class="muted">「設定」の「毎月決まって出ていくもの」と同じ一覧です。どちらで直しても両方に反映されます。</p>`;
+  }
+
+  function banksTab() {
+    const rows = state.data.accounts.filter((a) => a.type === 'bank' || a.accountNo).map((a) => `
+      <div class="list-row ${a.active ? '' : 'inactive'}"><div class="grow"><strong>${esc(a.name)}</strong><br>
+        <span class="muted">${[a.branchName, a.branchNo && `支店番号 ${a.branchNo}`, a.accountKind].filter(Boolean).map(esc).join('・') || '支店の記録なし'}</span>
+        ${a.accountNo ? `<div class="ct-acc"><span data-no="${a.id}">${esc(maskNo(a.accountNo))}</span><button type="button" class="btn small" data-act="show/${a.id}">表示</button><button type="button" class="btn small" data-act="copy/${a.id}">コピー</button></div>` : ''}</div>
+        <button type="button" class="btn small" data-act="acc/${a.id}">編集</button></div>`).join('');
+    return `<div class="sec-actions"><button class="btn primary" data-act="newacc">＋ 口座を追加</button></div>
+      <div class="card">${rows || '<p class="muted">銀行の口座がまだありません。</p>'}</div>
+      <p class="muted">「設定」の「口座」と同じ一覧です。口座番号は普段は隠しています。</p>`;
+  }
+
+  function editCard(c) {
+    const isNew = !c;
+    c = c || { name: '', kind: 'credit', accountId: '', payDay: '', annualFee: null, reward: '', last4: '', expiryMonth: '', lostPhone: '', email: '', note: '', active: true };
+    const banks = state.data.accounts.filter((a) => a.type === 'bank' && (a.active || a.id === c.accountId));
+    openDialog(`
+      <h2>${isNew ? 'カードを追加' : 'カードを編集'}</h2>
+      <div class="form-grid">
+        <label>カードの名前<input type="text" name="name" required autocomplete="off" value="${esc(c.name)}"></label>
+        <label>種類<select name="kind">${Object.entries(CARD_KINDS).map(([k, v]) => `<option value="${k}" ${k === c.kind ? 'selected' : ''}>${v.label}</option>`).join('')}</select></label>
+        <label>引き落とし銀行（プリペイドなどは未設定でOK）<select name="accountId"><option value="">（未設定）</option>${banks.map((a) => `<option value="${a.id}" ${a.id === c.accountId ? 'selected' : ''}>${esc(a.name)}</option>`).join('')}</select></label>
+        <label>引き落とし日（1〜31、任意。31は月末）<input type="text" inputmode="numeric" maxlength="2" name="payDay" value="${esc(c.payDay)}"></label>
+        <label>貯まるポイント（例：楽天ポイント 1%）<input type="text" name="reward" value="${esc(c.reward)}"></label>
+        <label>カード番号の下4桁だけ（任意）<input type="text" inputmode="numeric" maxlength="4" autocomplete="off" name="last4" value="${esc(c.last4)}"></label>
+        <label>有効期限（任意）<input type="month" name="expiryMonth" value="${esc(c.expiryMonth)}"></label>
+        <label>年会費（円・任意）<input type="text" inputmode="numeric" class="money" name="annualFee" value="${c.annualFee != null ? num(c.annualFee) : ''}"></label>
+        <label>紛失時の電話番号（任意）<input type="text" inputmode="tel" autocomplete="off" name="lostPhone" value="${esc(c.lostPhone)}"></label>
+        <label>登録メール（任意）<input type="text" inputmode="email" autocomplete="off" name="email" value="${esc(c.email)}"></label>
+        <label>メモ（任意）<input type="text" name="note" value="${esc(c.note)}"></label>
+        <label class="check"><input type="checkbox" name="active" ${c.active ? 'checked' : ''}> 使っている</label>
+      </div>
+      <p class="muted">カード番号の全桁、暗証番号、セキュリティコードは書かないでください。</p>
+      ${dialogActions(isNew)}
+    `, async (fd) => {
+      const t = (k) => String(fd.get(k) ?? '').trim();
+      const annualFee = parseMoney(fd.get('annualFee'));
+      if (Number.isNaN(annualFee)) { toast('年会費は数字で入力してください', true); return false; }
+      const item = {
+        id: c.id || newId(), name: t('name'), kind: t('kind'), accountId: t('accountId'), payDay: toDay(t('payDay')), annualFee, reward: t('reward'),
+        last4: toHalf(t('last4')), expiryMonth: t('expiryMonth'), lostPhone: t('lostPhone'), email: t('email'), note: t('note'),
+        active: fd.get('active') === 'on', sortOrder: c.sortOrder || nextSort(state.data.cards),
+      };
+      if (!item.name) { toast('カードの名前を入力してください', true); return false; }
+      if (item.last4 && !/^\d{4}$/.test(item.last4)) { toast('カード番号は下4桁の数字だけにしてください', true); return false; }
+      if (!textOk(item.payDay, [item.name, item.reward, item.lostPhone, item.email, item.note])) return false;
+      const ok = await run('saveCards', { cards: [item] }, '保存中…', '保存しました');
+      if (ok) refreshView();
+      return ok;
+    }, async () => {
+      if (!confirm(`「${c.name}」と、このカードからのチャージの記録を削除します。\nこのカードで払っているサブスクは残り、支払い方法が未設定になります。\n\n削除してよろしいですか？`)) return false;
+      const ok = await run('deleteCard', { id: c.id }, '削除中…', '削除しました');
+      if (ok) refreshView();
+      return ok;
+    });
+  }
+
+  function editCharge(g, fromKey) {
+    const isNew = !g;
+    g = g || { fromKey: fromKey || '', toId: '', toName: '', point: '', reward: '', note: '' };
+    const names = state.data.cards.filter((c) => c.active && ['prepaid', 'emoney'].includes(c.kind)).map((c) => c.name);
+    openDialog(`
+      <h2>${isNew ? 'チャージ先を追加' : 'チャージの記録を編集'}</h2>
+      <div class="form-grid">
+        <label>チャージ元<select name="fromKey">${payOptions(g.fromKey)}</select></label>
+        <label>チャージ先（一覧から選ぶか、名前を入力）<input type="text" name="toName" list="charge-to" required autocomplete="off" value="${esc(g.toName && chargeTo(g))}"></label>
+        <label>貯まるポイント（例：楽天ポイント。付かないなら「なし」）<input type="text" name="point" list="charge-point" autocomplete="off" value="${esc(g.point)}"></label>
+        <label>どれだけ貯まるか（例：0.5%、200円で1ポイント）<input type="text" name="reward" autocomplete="off" value="${esc(g.reward)}"></label>
+        <label>メモ（例：月5万円まで）<input type="text" name="note" value="${esc(g.note)}"></label>
+      </div>
+      <datalist id="charge-to">${names.map((n) => `<option value="${esc(n)}">`).join('')}</datalist>
+      <datalist id="charge-point">${state.data.points.map((p) => `<option value="${esc(p.name)}">`).join('')}</datalist>
+      ${dialogActions(isNew)}
+    `, async (fd) => {
+      const t = (k) => String(fd.get(k) ?? '').trim();
+      const toName = t('toName');
+      const same = state.data.cards.find((c) => c.id === g.toId && c.name === toName) || state.data.cards.find((c) => c.name === toName);
+      const item = { id: g.id || newId(), fromKey: t('fromKey'), toId: same ? same.id : '', toName, point: t('point'), reward: t('reward'), note: t('note'), sortOrder: g.sortOrder || nextSort(state.data.charges) };
+      if (!item.fromKey) { toast('チャージ元を選んでください', true); return false; }
+      if (!toName) { toast('チャージ先を入力してください', true); return false; }
+      if (same && item.fromKey === 'card:' + same.id) { toast('チャージ元とチャージ先が同じです', true); return false; }
+      if (!textOk('', [toName, item.point, item.reward, item.note])) return false;
+      const ok = await run('saveCharges', { charges: [item] }, '保存中…', '保存しました');
+      if (ok) refreshView();
+      return ok;
+    }, async () => {
+      if (!confirm('このチャージの記録を削除します。よろしいですか？')) return false;
+      const ok = await run('deleteCharge', { id: g.id }, '削除中…', '削除しました');
+      if (ok) refreshView();
+      return ok;
+    });
+  }
+
   function renderSettings() {
     const root = $('#view-settings');
     const accRows = state.data.accounts.map((a, i, arr) => `
@@ -2472,7 +2741,7 @@
 
   function editRecurring(r) {
     const isNew = !r;
-    r = r || { name: '', amount: '', cycle: 1, startMonth: thisMonth(), categoryId: '', active: true, note: '' };
+    r = r || { name: '', amount: '', cycle: 1, startMonth: thisMonth(), categoryId: '', active: true, note: '', email: '', payFrom: '', payDay: '' };
     const cats = state.data.categories.filter((c) => c.section !== 'income');
     openDialog(`
       <h2>${isNew ? '毎月決まって出ていくものを追加' : '毎月決まって出ていくものを編集'}</h2>
@@ -2481,6 +2750,9 @@
         <label>1回の金額（円）<input type="text" inputmode="numeric" class="money" name="amount" value="${r.amount !== '' ? num(r.amount) : ''}"></label>
         <label>支払いの間隔<select name="cycle">${[1, 2, 3, 6, 12].map((k) => `<option value="${k}" ${Number(r.cycle) === k ? 'selected' : ''}>${k === 1 ? '毎月' : k + 'か月ごと'}</option>`).join('')}</select></label>
         <label>支払いがある月（2か月ごと などのとき、どれか1つの月）<input type="month" name="startMonth" value="${r.startMonth || thisMonth()}"></label>
+        <label>支払日・更新日（1〜31、任意。31は月末）<input type="text" inputmode="numeric" name="payDay" maxlength="2" value="${esc(r.payDay)}"></label>
+        <label>支払い方法（どのカード・口座から）<select name="payFrom">${payOptions(r.payFrom)}</select></label>
+        <label>登録メール（任意）<input type="text" inputmode="email" autocomplete="off" name="email" value="${esc(r.email)}"></label>
         <label>入れる科目<select name="categoryId">${cats.map((c) => `<option value="${c.id}" ${c.id === r.categoryId ? 'selected' : ''}>${SECTION[c.section].label}：${esc(c.name)}</option>`).join('')}</select></label>
         <label>メモ（任意）<input type="text" name="note" value="${esc(r.note)}"></label>
         <label class="check"><input type="checkbox" name="active" ${r.active ? 'checked' : ''}> 使う（チェックを外すと下書きに入りません）</label>
@@ -2493,15 +2765,18 @@
         id: r.id || newId(), name: String(fd.get('name')).trim(), amount, cycle: Number(fd.get('cycle')),
         startMonth: fd.get('startMonth') || '', categoryId: fd.get('categoryId'), note: String(fd.get('note') || ''),
         active: fd.get('active') === 'on', sortOrder: r.sortOrder || nextSort(state.data.recurring),
+        email: String(fd.get('email')).trim(), payFrom: fd.get('payFrom'), payDay: toDay(fd.get('payDay')),
       };
+      if (!textOk(item.payDay, [item.name, item.note, item.email])) return false;
+      if (!gasReady([item.email, item.payFrom, item.payDay])) return false;
       if (!item.name) { toast('名前を入力してください', true); return false; }
       const ok = await run('saveRecurring', { recurring: [item] }, '保存中…', '保存しました');
-      if (ok) renderSettings();
+      if (ok) refreshView();
       return ok;
     }, async () => {
       if (!confirm(`「${r.name}」を削除します。よろしいですか？（入力済みの収支は消えません）`)) return false;
       const ok = await run('deleteRecurring', { id: r.id }, '削除中…', '削除しました');
-      if (ok) renderSettings();
+      if (ok) refreshView();
       return ok;
     });
   }
@@ -2575,7 +2850,7 @@
 
   function editAccount(a) {
     const isNew = !a;
-    a = a || { name: '', type: 'bank', institution: '', active: true, note: '' };
+    a = a || { name: '', type: 'bank', institution: '', active: true, note: '', branchName: '', branchNo: '', accountKind: '', accountNo: '' };
     openDialog(`
       <h2>${isNew ? '口座を追加' : '口座を編集'}</h2>
       <div class="form-grid">
@@ -2584,6 +2859,13 @@
           <select name="type">${ACCOUNT_TYPES.map((t) => `<option value="${t.id}" ${t.id === a.type ? 'selected' : ''}>${t.label}</option>`).join('')}</select>
         </label>
         <label>金融機関名（任意）<input type="text" name="institution" value="${esc(a.institution)}"></label>
+        <div class="form-grid" id="branch-fields">
+          <label>支店名（任意）<input type="text" name="branchName" autocomplete="off" value="${esc(a.branchName)}"></label>
+          <label>支店番号（任意）<input type="text" inputmode="numeric" autocomplete="off" name="branchNo" value="${esc(a.branchNo)}"></label>
+          <label>預金の種類<select name="accountKind">${['', '普通', '当座', '貯蓄'].map((k) => `<option value="${k}" ${k === (a.accountKind || '') ? 'selected' : ''}>${k || '（未設定）'}</option>`).join('')}</select></label>
+          <label>口座番号（任意）<input type="text" inputmode="numeric" autocomplete="off" name="accountNo" value="${esc(a.accountNo)}"></label>
+          <p class="muted" style="margin:0">暗証番号やログインのパスワードは書かないでください。</p>
+        </div>
         <label>メモ（任意）<input type="text" name="note" value="${esc(a.note)}"></label>
         <label class="check"><input type="checkbox" name="active" ${a.active ? 'checked' : ''}> 入力画面に表示する</label>
       </div>
@@ -2593,12 +2875,14 @@
       const item = {
         id: a.id || newId(), name: String(fd.get('name')).trim(), type: fd.get('type'),
         institution: String(fd.get('institution')).trim(), note: String(fd.get('note')),
+        branchName: String(fd.get('branchName')).trim(), branchNo: toHalf(fd.get('branchNo')), accountKind: fd.get('accountKind'), accountNo: toHalf(fd.get('accountNo')),
         active: fd.get('active') === 'on',
         sortOrder: a.sortOrder || (Math.max(0, ...state.data.accounts.map((x) => x.sortOrder || 0)) + 1),
       };
       if (!item.name) { toast('口座の名前を入力してください', true); return false; }
+      if (!gasReady([item.branchName, item.branchNo, item.accountKind, item.accountNo])) return false;
       const ok = await run('saveAccounts', { accounts: [item] }, '保存中…', '保存しました');
-      if (ok) renderSettings();
+      if (ok) refreshView();
       return ok;
     }, async () => {
       const n = new Set(state.data.balances.filter((b) => b.accountId === a.id).map((b) => b.month)).size;
@@ -2607,9 +2891,14 @@
         : '') + '\n\n削除してよろしいですか？';
       if (!confirm(msg)) return false;
       const ok = await run('deleteAccount', { id: a.id }, '削除中…', '削除しました');
-      if (ok) renderSettings();
+      if (ok) refreshView();
       return ok;
     });
+    // 支店・口座番号の欄は、銀行と証券のときだけ出す
+    const type = $('#edit-form [name="type"]');
+    const toggle = () => { $('#branch-fields').hidden = !['bank', 'securities', 'nisa'].includes(type.value); };
+    type.addEventListener('change', toggle);
+    toggle();
   }
 
   function editPoint(p) {
@@ -2669,6 +2958,7 @@
           const db = JSON.parse(raw);
           // 以前のデモデータには収支・事業の表が無いので、足しておく
           if (!db.categories) { const add = this.samplePl(); Object.assign(db, add); this.save(db); }
+          if (!db.cards) { Object.assign(db, this.sampleContracts(db)); this.save(db); }
           return db;
         } catch (e) { /* 作り直す */ }
       }
@@ -2715,7 +3005,27 @@
       });
       accounts.forEach((a) => { delete a._base; delete a._step; });
       points.forEach((p) => { delete p._base; delete p._step; });
-      return { accounts, balances, points, pointBalances, ...this.samplePl() };
+      const db = { accounts, balances, points, pointBalances, ...this.samplePl() };
+      return Object.assign(db, this.sampleContracts(db));
+    },
+    // 契約のサンプル（番号などはすべて架空）
+    sampleContracts(db) {
+      const banks = db.accounts.filter((a) => a.type === 'bank');
+      const bank = (i) => (banks[i] || banks[0] || { id: '' }).id;
+      const accounts = db.accounts.map((a) => (a.id === bank(0) ? { ...a, branchName: 'サンプル支店', branchNo: '001', accountKind: '普通', accountNo: '0123456' } : a));
+      const base = { annualFee: null, reward: '', last4: '', expiryMonth: '', lostPhone: '', email: '', note: '', payDay: '', accountId: '', active: true };
+      const cards = [
+        { id: 'dk0', name: 'サンプルカードA', kind: 'credit', accountId: bank(0), payDay: '27', reward: '楽天ポイント 1%', last4: '1234', expiryMonth: addMonths(thisMonth(), 2), lostPhone: '0120-000-000', email: 'sample@example.com' },
+        { id: 'dk1', name: 'サンプルカードB（ゴールド）', kind: 'credit', accountId: bank(1), payDay: '10', annualFee: 5500, reward: 'Vポイント 0.5%', last4: '5678', expiryMonth: addMonths(thisMonth(), 30) },
+        { id: 'dk2', name: 'サンプルプリペイド', kind: 'prepaid', reward: '0.5%', note: 'チャージ上限は月5万円' },
+      ].map((c, i) => ({ ...base, ...c, sortOrder: i + 1 }));
+      const charges = [
+        { id: 'dg0', fromKey: 'card:dk0', toId: 'dk2', toName: 'サンプルプリペイド', point: '楽天ポイント', reward: '0.5%', note: '' },
+        { id: 'dg1', fromKey: 'card:dk1', toId: '', toName: '交通系IC', point: 'Vポイント', reward: '200円で1ポイント', note: '月3万円まで' },
+      ].map((c, i) => ({ ...c, sortOrder: i + 1 }));
+      const from = ['card:dk0', 'card:dk1', 'account:' + bank(0), ''];
+      const recurring = db.recurring.map((r, i) => ({ ...r, payFrom: r.payFrom || from[i] || '', payDay: r.payDay || (i < 2 ? '15' : ''), email: r.email || (i === 0 ? 'sample@example.com' : '') }));
+      return { accounts, cards, charges, recurring };
     },
     samplePl() {
       const cats = [
@@ -2793,6 +3103,13 @@
           break;
         case 'saveRecurring': this.upsert(db.recurring, p.recurring); break;
         case 'deleteRecurring': db.recurring = db.recurring.filter((x) => x.id !== p.id); break;
+        case 'saveCards': this.upsert(db.cards, p.cards); break;
+        case 'deleteCard':
+          db.cards = db.cards.filter((x) => x.id !== p.id);
+          db.charges = db.charges.filter((x) => x.fromKey !== 'card:' + p.id);
+          break;
+        case 'saveCharges': this.upsert(db.charges, p.charges); break;
+        case 'deleteCharge': db.charges = db.charges.filter((x) => x.id !== p.id); break;
         case 'saveBizPresets': this.upsert(db.bizPresets, p.bizPresets); break;
         case 'deleteBizPreset': db.bizPresets = db.bizPresets.filter((x) => x.id !== p.id); break;
         case 'saveSettings':
@@ -2838,7 +3155,7 @@
     state.pinSession = null;
     state.data = emptyData();
     destroyCharts();
-    ['#view-home', '#view-input', '#view-pl', '#view-biz', '#view-tax', '#view-settings'].forEach((id) => { $(id).innerHTML = ''; });
+    ['#view-home', '#view-input', '#view-pl', '#view-biz', '#view-tax', '#view-contracts', '#view-settings'].forEach((id) => { $(id).innerHTML = ''; });
     const dlg = $('#edit-dialog');
     if (dlg.open) dlg.close();
   }

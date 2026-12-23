@@ -424,3 +424,18 @@ details summary { cursor: pointer; font-weight: 600; font-size: 14px; }
 .pt-val { text-align: right; white-space: nowrap; }
 .pt-row small { color: var(--text-2); font-size: 12px; }
 .pt-row b { font-variant-numeric: tabular-nums; }
+
+/* ===== 契約 ===== */
+.ct-tabs { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 4px; background: var(--surface); padding: 4px; border-radius: 14px; box-shadow: var(--shadow); }
+.ct-tabs a { text-align: center; padding: 8px 2px; border-radius: 10px; font-size: 14px; font-weight: 700; color: var(--text-2); text-decoration: none; }
+.ct-tabs a.on { background: var(--accent-soft); color: var(--accent); }
+.ct-node { display: flex; align-items: baseline; gap: 8px; width: 100%; padding: 7px 0; border: 0; background: none; color: inherit; font: inherit; text-align: left; cursor: pointer; }
+.ct-node .grow { flex: 1; min-width: 0; overflow-wrap: anywhere; }
+.ct-node small { display: block; color: var(--text-2); font-size: 12px; font-weight: 400; }
+.ct-node .amt { font-variant-numeric: tabular-nums; white-space: nowrap; font-weight: 600; font-size: 14px; }
+.ct-node.top { font-weight: 800; font-size: 16px; padding-top: 0; }
+.ct-node.mid { font-weight: 700; }
+.ct-node.leaf { font-size: 14px; }
+.ct-branch { margin-left: 9px; padding-left: 14px; border-left: 2px solid var(--grid); }
+.ct-acc { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-variant-numeric: tabular-nums; margin-top: 4px; }
+#view-contracts td a { color: var(--accent); }

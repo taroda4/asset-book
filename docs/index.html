@@ -5,7 +5,8 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="robots" content="noindex, nofollow">
   <title>マイ資産帳</title>
-  <meta name="theme-color" content="#257de0">
+  <meta name="theme-color" content="#f2f3f5" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#0f1011" media="(prefers-color-scheme: dark)">
   <link rel="manifest" href="manifest.webmanifest">
   <link rel="icon" href="icons/icon.svg" type="image/svg+xml">
   <link rel="apple-touch-icon" href="icons/icon-180.png">
@@ -15,15 +16,34 @@
 </head>
 <body>
   <header class="topbar">
-    <div class="brand">マイ資産帳</div>
-    <nav class="tabs" id="tabs" hidden>
-      <a href="#home" data-view="home"><span class="tab-ico" aria-hidden="true">◎</span><span>ホーム</span></a>
-      <a href="#pl" data-view="pl"><span class="tab-ico" aria-hidden="true">¥</span><span>収支</span></a>
-      <a href="#biz" data-view="biz"><span class="tab-ico" aria-hidden="true">▤</span><span>事業</span></a>
-      <a href="#input" data-view="input"><span class="tab-ico" aria-hidden="true">✎</span><span>月末入力</span></a>
-      <a href="#settings" data-view="settings"><span class="tab-ico" aria-hidden="true">⚙</span><span>設定</span></a>
+    <a class="brand" href="#home" aria-label="マイ資産帳（ホームへ）"><span class="brand-ico" aria-hidden="true">¥</span>マイ資産帳</a>
+    <nav class="tabs" id="tabs" hidden aria-label="メイン">
+      <a href="#home" data-view="home">ホーム</a>
+      <a href="#pl" data-view="pl">収支</a>
+      <a href="#biz" data-view="biz">事業</a>
+      <a href="#tax" data-view="tax">確定申告</a>
+      <a href="#input" data-view="input">月末入力</a>
+      <a href="#settings" data-view="settings">設定</a>
     </nav>
+    <button type="button" class="burger" id="burger" hidden aria-label="メニューを開く" aria-expanded="false" aria-controls="drawer">
+      <span></span><span></span><span></span>
+    </button>
   </header>
+
+  <div class="drawer-overlay" id="drawer-overlay" hidden></div>
+  <nav class="drawer" id="drawer" aria-label="メニュー" hidden>
+    <div class="drawer-head"><b>メニュー</b><button type="button" class="drawer-x" id="drawer-close" aria-label="メニューを閉じる">✕</button></div>
+    <a class="mi" href="#home" data-view="home"><span class="mi-ic" style="background:var(--accent)">⌂</span>ホーム</a>
+    <a class="mi" href="#pl" data-view="pl"><span class="mi-ic" style="background:var(--s1)">¥</span>収支</a>
+    <a class="mi" href="#biz" data-view="biz"><span class="mi-ic" style="background:var(--s2)">▤</span>事業の帳簿</a>
+    <a class="mi" href="#tax" data-view="tax"><span class="mi-ic" style="background:var(--s7)">✓</span>確定申告</a>
+    <a class="mi" href="#input" data-view="input"><span class="mi-ic" style="background:var(--s3)">✎</span>月末入力</a>
+    <a class="mi" href="#settings" data-view="settings"><span class="mi-ic" style="background:#8e8e93">⚙</span>設定</a>
+    <div class="drawer-sub" id="drawer-sub">
+      <button type="button" class="mi sub" id="drawer-lock">🔒 ロックする</button>
+      <button type="button" class="mi sub" id="drawer-logout">↩ ログアウト</button>
+    </div>
+  </nav>
 
   <div id="demo-banner" class="demo-banner" hidden>
     デモモードです。データはこの端末のブラウザにだけ保存されます（サンプルデータ入り）。

@@ -137,10 +137,37 @@
     clear() { this.token = null; localStorage.removeItem(this.key); },
   };
 
+  // メニュー（PC は上のタブ、スマホ・iPad は右上の ☰）
+  function setNav(on) {
+    state.inApp = on;
+    $('#tabs').hidden = !on;
+    $('#burger').hidden = !on;
+    closeDrawer();
+  }
+  function openDrawer() {
+    $('#drawer').hidden = false; $('#drawer-overlay').hidden = false;
+    requestAnimationFrame(() => document.body.classList.add('drawer-open'));
+    $('#burger').setAttribute('aria-expanded', 'true');
+    $('#drawer-close').focus();
+  }
+  function closeDrawer() {
+    if ($('#drawer').hidden) return;
+    document.body.classList.remove('drawer-open');
+    $('#burger').setAttribute('aria-expanded', 'false');
+    setTimeout(() => { $('#drawer').hidden = true; $('#drawer-overlay').hidden = true; }, 200);
+  }
+  $('#burger').addEventListener('click', openDrawer);
+  $('#drawer-close').addEventListener('click', closeDrawer);
+  $('#drawer-overlay').addEventListener('click', closeDrawer);
+  $('#drawer').addEventListener('click', (e) => { if (e.target.closest('a')) closeDrawer(); });
+  document.addEventListener('keydown', (e) => { if (e.key === 'Escape') closeDrawer(); });
+  $('#drawer-lock').addEventListener('click', () => { closeDrawer(); showPin('unlock', 'ロックしました。'); });
+  $('#drawer-logout').addEventListener('click', () => { closeDrawer(); logout(); });
+
   function showLogin(message) {
     Auth.clear();
     lockData();
-    $('#tabs').hidden = true;
+    setNav(false);
     document.querySelectorAll('.view').forEach((v) => { v.hidden = v.id !== 'view-login'; });
     $('#login-message').textContent = message || '';
     if (!CONFIG.GOOGLE_CLIENT_ID) {
@@ -351,10 +378,11 @@
 
   // ===== 画面切り替え =====
   function route() {
-    const view = (location.hash || '#home').slice(1);
+    const [view, sub] = (location.hash || '#home').slice(1).split('/');
+    state.settingsSection = view === 'settings' ? sub || null : null;
     const valid = ['home', 'input', 'pl', 'biz', 'tax', 'settings'].includes(view) ? view : 'home';
     document.querySelectorAll('.view').forEach((v) => { v.hidden = v.id !== 'view-' + valid; });
-    document.querySelectorAll('#tabs a').forEach((a) => a.classList.toggle('active', a.dataset.view === (valid === 'tax' ? 'biz' : valid)));
+    document.querySelectorAll('#tabs a, #drawer a').forEach((a) => { const on = a.dataset.view === valid; a.classList.toggle('active', on); if (on) a.setAttribute('aria-current', 'page'); else a.removeAttribute('aria-current'); });
     if (valid === 'home') renderHome();
     if (valid === 'input') { state.inputCat = null; renderInput(); }
     if (valid === 'pl') renderPl();
@@ -365,6 +393,22 @@
   }
 
   // ===== ホーム =====
+  // 小さな推移グラフ（SVG）。色は CSS の変数で指定するので、ダークモードでも自動で切り替わる
+  function spark(values, color, opt = {}) {
+    const h = opt.h || 34, w = 200;
+    const vals = values.filter((v) => v != null);
+    if (vals.length < 2) return `<svg class="spark" viewBox="0 0 ${w} ${h}" aria-hidden="true"></svg>`;
+    const mn = Math.min(...vals), mx = Math.max(...vals), r = mx - mn || 1;
+    const pts = vals.map((v, i) => [(i * w) / (vals.length - 1), h - 4 - ((v - mn) / r) * (h - 10)]);
+    const d = pts.map((p, i) => (i ? 'L' : 'M') + p[0].toFixed(1) + ' ' + p[1].toFixed(1)).join(' ');
+    const last = pts[pts.length - 1];
+    return `<svg class="spark" viewBox="0 0 ${w} ${h}" preserveAspectRatio="none" aria-hidden="true">
+      ${opt.fill ? `<path d="${d} L${w} ${h} L0 ${h}Z" style="fill:${color};opacity:${opt.fillOpacity || 0.12}"/>` : ''}
+      <path d="${d}" style="fill:none;stroke:${color};stroke-width:2;stroke-linejoin:round" vector-effect="non-scaling-stroke"/>
+      <circle cx="${last[0]}" cy="${last[1]}" r="3.5" style="fill:${color}" vector-effect="non-scaling-stroke"/>
+    </svg>`;
+  }
+
   function renderHome() {
     const root = $('#view-home');
     destroyCharts();
@@ -383,95 +427,106 @@
     const cur = summary(m);
     const pm = prevMonthOf(m);
     const prev = pm ? summary(pm) : null;
+    const upTo = ms.filter((x) => x <= m);
+    const recent = upTo.slice(-12);
+    const dCls = (d) => (d > 0 ? 'up' : d < 0 ? 'down' : 'flat');
+    const arrow = (d) => (d > 0 ? '▲' : d < 0 ? '▼' : '±');
 
-    const deltaHtml = (curV, prevV) => {
-      if (prevV == null) return '<span class="delta flat">—</span>';
-      const d = curV - prevV;
-      const cls = d > 0 ? 'up' : d < 0 ? 'down' : 'flat';
-      const arrow = d > 0 ? '▲' : d < 0 ? '▼' : '';
-      const p = prevV !== 0 ? `<span class="pct">（${pct((d / Math.abs(prevV)) * 100)}）</span>` : '';
-      return `<span class="delta ${cls}">${arrow} ${signedYen(d)}${p}</span>`;
-    };
+    // 合計
+    const netD = prev ? cur.net - prev.net : null;
+    const netP = prev && prev.net ? (netD / Math.abs(prev.net)) * 100 : null;
+
+    // 入力ボタン：最後に入力した月が今月より前なら、今月を入力
+    const lastM = ms[ms.length - 1], target = lastM < thisMonth() ? thisMonth() : lastM;
+
+    // 今月の収支・今年の事業
+    const plM = m;
+    const P = plSummary(plM);
+    const hasPl = Object.values(P.sec).some((s) => s.has);
+    const year = m.slice(0, 4);
+    const T = bizTotals(bizEntriesOf(year + '-'));
+    const bizCum = []; let cum = 0;
+    for (let i = 1; i <= Number(m.slice(5)); i++) { cum += bizTotals(bizEntriesOf(`${year}-${String(i).padStart(2, '0')}`)).profit; bizCum.push(cum); }
+    const hasBiz = state.data.bizEntries.some((e) => e.date.startsWith(year));
 
     const rows = GROUPS.filter((g) => cur.groups[g.id] !== 0 || (prev && prev.groups[g.id] !== 0));
+    const total = rows.reduce((s, g) => s + Math.max(0, cur.groups[g.id]), 0);
+    const tile = (g) => {
+      const v = cur.groups[g.id], d = prev ? v - prev.groups[g.id] : null;
+      return `<button type="button" class="tile ${state.homeGroup === g.id ? 'selected' : ''}" data-group="${g.id}" aria-expanded="${state.homeGroup === g.id}">
+        <span class="tile-h"><span class="dot" style="background:var(${g.color})"></span>${g.label}<span class="chev" aria-hidden="true">›</span></span>
+        <span class="tile-v">${yen(v)}</span>
+        <span class="tile-d ${d == null ? 'flat' : dCls(d)}">${d == null ? '—' : `${arrow(d)} ${yen(Math.abs(d))}`}</span>
+        ${spark(recent.map((x) => summary(x).groups[g.id]), `var(${g.color})`)}
+      </button>`;
+    };
+    const selGroup = GROUPS.find((g) => g.id === state.homeGroup && rows.includes(g));
 
     root.innerHTML = `
-      <div class="toolbar">
-        <h1>${monthLabel(m)}末の資産</h1>
-        <span class="seg" id="view-switch" role="group" aria-label="表示の切り替え">
-          <button type="button" data-v="fin" class="${state.view === 'fin' ? 'active' : ''}">金融資産</button>
-          <button type="button" data-v="all" class="${state.view === 'all' ? 'active' : ''}">すべて（不動産込み）</button>
-        </span>
-        <label class="muted">表示する月
-          <select id="home-month" style="width:auto;margin-left:6px">
-            ${ms.slice().reverse().map((x) => `<option value="${x}" ${x === m ? 'selected' : ''}>${monthLabel(x)}</option>`).join('')}
-          </select>
+      <div class="asof">
+        <span>${monthLabel(m)}末の時点</span>
+        <label class="chip-select"><span class="sr-only">表示する月</span>
+          <select id="home-month">${ms.slice().reverse().map((x) => `<option value="${x}" ${x === m ? 'selected' : ''}>${monthLabel(x)}</option>`).join('')}</select>
         </label>
       </div>
 
-      <div class="card hero">
-        <div class="label">${heroLabel(cur)}</div>
-        <div class="hero-num">${yen(cur.net)}</div>
-        <div>${deltaHtml(cur.net, prev ? prev.net : null)} <span class="muted">${pm ? monthLabel(pm) + '末と比べて' : '比べる前の月のデータがありません'}</span></div>
-        ${cur.debt ? `<div class="sub">資産 ${yen(cur.assets)} ／ ${state.view === 'fin' ? 'ローン' : '負債'} ${yen(cur.debt)}</div>` : ''}
-        ${state.view === 'fin' && (cur.estate || cur.mortgage) ? '<div class="sub">不動産と住宅ローンは含めていません（下の「不動産・住宅ローン」を参照）</div>' : ''}
+      <section class="hero-card">
+        <div class="hero-seg" id="view-switch" role="group" aria-label="表示の切り替え">
+          <button type="button" data-v="fin" class="${state.view === 'fin' ? 'on' : ''}">金融資産</button>
+          <button type="button" data-v="all" class="${state.view === 'all' ? 'on' : ''}">不動産も含む</button>
+        </div>
+        <div class="hero-label">${heroLabel(cur)}</div>
+        <div class="hero-big">${yen(cur.net)}</div>
+        <span class="hero-pill">${netD == null ? '前の月のデータがありません' : `${arrow(netD)} ${yen(Math.abs(netD))}${netP != null ? `　${pct(netP)}` : ''}　<span class="soft">前月比</span>`}</span>
+        ${cur.debt ? `<div class="hero-sub">資産 ${yen(cur.assets)} ／ ${state.view === 'fin' ? 'ローン' : '負債'} −${yen(cur.debt)}</div>` : ''}
+        ${spark(recent.map((x) => summary(x).net), '#ffffff', { h: 64, fill: true, fillOpacity: 0.16 })}
+      </section>
+
+      <a class="cta" href="#input">
+        <span class="cta-ic" aria-hidden="true">✎</span>
+        <span class="cta-txt"><b>${monthLabel(target)}末の残高を入力</b><small>前回の入力：${monthLabel(lastM)}末</small></span>
+        <span class="cta-go">入力 ›</span>
+      </a>
+
+      <div class="tile-grid two">
+        <a class="tile" href="#pl">
+          <span class="tile-h">${monthLabel(plM).replace(/^\d+年/, '')}の収支<span class="chev" aria-hidden="true">›</span></span>
+          ${hasPl ? `<span class="tile-v ${dCls(P.rest.actual)}">${signedYen(P.rest.actual)}</span>
+          <span class="tile-s">収入 ${yen(P.A.actual)} ／ 支出 ${yen(P.B.actual + P.C.actual)}</span>
+          <span class="pl-bars" aria-hidden="true">${(() => { const mx = Math.max(P.A.actual, P.B.actual + P.C.actual, 1); return `<i style="width:${(P.A.actual / mx) * 100}%;background:var(--up)"></i><i style="width:${((P.B.actual + P.C.actual) / mx) * 100}%;background:var(--down)"></i>`; })()}</span>`
+          : '<span class="tile-v flat">—</span><span class="tile-s">この月の収支はまだ入力されていません</span>'}
+        </a>
+        <a class="tile" href="#biz">
+          <span class="tile-h">事業 ${year}年の利益<span class="chev" aria-hidden="true">›</span></span>
+          ${hasBiz ? `<span class="tile-v ${T.profit < 0 ? 'down' : ''}">${yen(T.profit)}</span>
+          <span class="tile-s">売上 ${yen(T.sales)} ／ 経費 ${yen(T.cost)}</span>
+          ${spark(bizCum, 'var(--accent)', { fill: true })}` : '<span class="tile-v flat">—</span><span class="tile-s">この年の記録はまだありません</span>'}
+        </a>
       </div>
 
-      <div class="grid-2">
-        <div class="card">
-          <h2>${state.view === 'fin' ? '金融資産の推移' : '純資産の推移'}
-            <span class="seg" id="trend-range">
-              <button type="button" data-v="12" class="${state.trendRange === '12' ? 'active' : ''}">1年</button>
-              <button type="button" data-v="all" class="${state.trendRange === 'all' ? 'active' : ''}">全期間</button>
-            </span>
-          </h2>
-          <div class="chart-box"><canvas id="chart-trend" aria-label="総資産の推移グラフ" role="img"></canvas></div>
-        </div>
+      <div class="sec-head"><h2>資産の内訳</h2><button type="button" class="link-btn" id="show-accounts">${state.homeGroup === 'all' ? '閉じる' : '口座ごとに見る'}</button></div>
+      <div class="tile-grid groups">${rows.map(tile).join('')}
+        ${cur.debt ? `<div class="tile static"><span class="tile-h"><span class="dot" style="background:var(--axis)"></span>${state.view === 'fin' ? 'ローン' : '負債'}</span><span class="tile-v">−${yen(cur.debt)}</span><span class="tile-d ${prev ? dCls(prev.debt - cur.debt) : 'flat'}">${prev ? `${arrow(prev.debt - cur.debt)} ${yen(Math.abs(cur.debt - prev.debt))}` : '—'}</span>${spark(recent.map((x) => summary(x).debt), 'var(--axis)')}</div>` : ''}
+      </div>
+      ${selGroup || state.homeGroup === 'all' ? `<div class="card">
+        <h2>${selGroup ? `<span><span class="swatch" style="background:var(${selGroup.color})"></span>${selGroup.label}の口座</span>` : '口座ごとの内訳'}<button type="button" class="icon-btn" id="close-group" aria-label="閉じる">✕</button></h2>
+        ${accountDetailTable(m, pm, selGroup ? selGroup.id : null)}
+      </div>` : ''}
 
-        <div class="card">
-          <h2>資産の構成</h2>
-          <div class="donut-wrap">
-            <div class="chart-box"><canvas id="chart-donut" aria-label="資産の構成グラフ" role="img"></canvas></div>
-            <table>
-              <thead><tr><th>種類</th><th class="num">金額</th><th class="num">割合</th></tr></thead>
-              <tbody>
-                ${rows.map((g) => `
-                  <tr>
-                    <td><span class="swatch" style="background:var(${g.color})"></span>${g.label}</td>
-                    <td class="num">${yen(cur.groups[g.id])}</td>
-                    <td class="num">${cur.assets > 0 ? ((cur.groups[g.id] / cur.assets) * 100).toFixed(1) + '%' : '—'}</td>
-                  </tr>`).join('')}
-              </tbody>
-            </table>
+      <div class="two-col">
+        <section class="card">
+          <h2>${state.view === 'fin' ? '金融資産の推移' : '純資産の推移'}</h2>
+          <div class="period-chips" id="trend-range" role="group" aria-label="期間">
+            ${[['6', '6か月'], ['12', '1年'], ['all', 'すべて']].map(([v, l]) => `<button type="button" data-v="${v}" class="${state.trendRange === v ? 'on' : ''}">${l}</button>`).join('')}
           </div>
-          ${rows.some((g) => g.id === 'other') ? '<p class="muted" style="margin:8px 0 0">その他：保険・金・FX・暗号資産など</p>' : ''}
-        </div>
-      </div>
-
-      <div class="card">
-        <h2>前月との比較</h2>
-        <table>
-          <thead><tr><th>種類</th><th class="num">${monthLabel(m)}末</th><th class="num">増減</th></tr></thead>
-          <tbody>
-            ${rows.map((g) => `
-              <tr>
-                <td><span class="swatch" style="background:var(${g.color})"></span>${g.label}</td>
-                <td class="num">${yen(cur.groups[g.id])}</td>
-                <td class="num">${deltaHtml(cur.groups[g.id], prev ? prev.groups[g.id] : null)}</td>
-              </tr>`).join('')}
-            ${cur.debt || (prev && prev.debt) ? `
-              <tr>
-                <td><span class="swatch" style="background:var(--axis)"></span>${state.view === 'fin' ? 'ローン（住宅ローン以外）' : '負債'}</td>
-                <td class="num">−${yen(cur.debt)}</td>
-                <td class="num">${prev ? deltaHtml(-cur.debt, -prev.debt) : '—'}</td>
-              </tr>` : ''}
-          </tbody>
-          <tfoot><tr><td>${state.view === 'fin' ? '金融資産' : cur.debt ? '純資産' : '合計'}</td><td class="num">${yen(cur.net)}</td><td class="num">${deltaHtml(cur.net, prev ? prev.net : null)}</td></tr></tfoot>
-        </table>
-        <details style="margin-top:12px">
-          <summary>口座ごとの内訳を見る</summary>
-          ${accountDetailTable(m, pm)}
-        </details>
+          <div class="chart-box" style="height:220px"><canvas id="chart-trend" aria-label="資産の推移グラフ" role="img"></canvas></div>
+        </section>
+        <section class="card">
+          <h2>資産の構成</h2>
+          <div class="stack-bar" aria-hidden="true">${rows.filter((g) => cur.groups[g.id] > 0).map((g) => `<span style="flex:${cur.groups[g.id]};background:var(${g.color})"></span>`).join('')}</div>
+          <div class="legend-rows">${rows.map((g) => `<div class="lr"><span class="dot" style="background:var(${g.color})"></span><span>${g.label}</span><span class="amt">${yen(cur.groups[g.id])}</span><span class="pc">${total > 0 ? ((Math.max(0, cur.groups[g.id]) / total) * 100).toFixed(1) + '%' : '—'}</span></div>`).join('')}</div>
+          ${rows.some((g) => g.id === 'other') ? '<p class="muted" style="margin:10px 0 0">その他：保険・金・FX・暗号資産など</p>' : ''}
+        </section>
       </div>
 
       ${securitiesCard(m)}
@@ -492,8 +547,12 @@
       const b = e.target.closest('button'); if (!b) return;
       state.trendRange = b.dataset.v; renderHome();
     });
+    root.querySelectorAll('[data-group]').forEach((b) => b.addEventListener('click', () => {
+      state.homeGroup = state.homeGroup === b.dataset.group ? null : b.dataset.group; renderHome();
+    }));
+    $('#show-accounts').addEventListener('click', () => { state.homeGroup = state.homeGroup === 'all' ? null : 'all'; renderHome(); });
+    const cg = $('#close-group'); if (cg) cg.addEventListener('click', () => { state.homeGroup = null; renderHome(); });
     drawTrend(ms, m);
-    drawDonut(cur, rows);
     drawMortgage(ms, m);
     drawSecurities(ms, m);
   }
@@ -518,13 +577,14 @@
     const cls = (g) => (g > 0 ? 'up' : g < 0 ? 'down' : 'flat');
     return `
       <div class="card">
-        <h2>証券の元手と評価額 <span class="muted">${monthLabel(m)}末・取得額がわかる ${S.n} 口座</span></h2>
+        <h2>証券の元手と評価額</h2>
+        <p class="muted" style="margin:-6px 0 10px">${monthLabel(m)}末・取得額がわかる ${S.n} 口座</p>
         <div class="grid-2">
           <div>
-            <div class="stat-row">
-              <div class="stat"><div class="label">元手（取得額）</div><div class="stat-num">${yen(S.cost)}</div></div>
-              <div class="stat"><div class="label">評価額</div><div class="stat-num">${yen(S.value)}</div></div>
-              <div class="stat"><div class="label">含み益</div><div class="stat-num"><span class="delta ${cls(S.gain)}">${signedYen(S.gain)}</span></div></div>
+            <div class="mini-stats">
+              <div><small>元手（取得額）</small><b>${yen(S.cost)}</b></div>
+              <div><small>評価額</small><b>${yen(S.value)}</b></div>
+              <div><small>含み益</small><b class="delta ${cls(S.gain)}">${signedYen(S.gain)}</b></div>
             </div>
             <p class="muted" style="margin:6px 0 0">元手に対して ${S.cost ? pct((S.gain / S.cost) * 100) : '—'}</p>
           </div>
@@ -594,12 +654,18 @@
       </div>`;
   }
 
-  function accountDetailTable(m, pm) {
+  function accountDetailTable(m, pm, groupId) {
+    if (groupId === 'points') {
+      const pts = state.data.points.filter((p) => pointOf(m, p.id));
+      if (!pts.length) return '<p class="muted">この月のポイントはありません。</p>';
+      return `<table><thead><tr><th>名前</th><th class="num">円換算</th></tr></thead><tbody>${pts.map((p) => { const r = pointOf(m, p.id); return `<tr><td>${esc(p.name)}</td><td class="num">${p.includeInTotal ? yen(r.amount * (p.rate ?? 1)) : '<span class="muted">含めない</span>'}</td></tr>`; }).join('')}</tbody></table>`;
+    }
     const list = state.data.accounts
       .filter((a) => state.view === 'all' || !['realestate', 'mortgage'].includes(a.type))
+      .filter((a) => !groupId || (TYPE[a.type] ? TYPE[a.type].group : 'other') === groupId)
       .filter((a) => balanceOf(m, a.id) != null || (pm && balanceOf(pm, a.id) != null));
     if (!list.length) return '<p class="muted">この月の口座データはありません。</p>';
-    return `<table style="margin-top:8px">
+    return `<table>
       <thead><tr><th>口座</th><th class="num">残高</th><th class="num">増減</th></tr></thead>
       <tbody>${list.map((a) => {
         const v = balanceOf(m, a.id); const p = pm ? balanceOf(pm, a.id) : null;
@@ -622,25 +688,21 @@
       <div class="card">
         <h2>ポイント・マイル <span class="muted">${monthLabel(m)}末</span></h2>
         ${soon.length ? `<div class="notice" style="margin-bottom:10px">⚠ 有効期限が90日以内のものが ${soon.length} 件あります。</div>` : ''}
-        <table>
-          <thead><tr><th>名前</th><th class="num">残高</th><th class="num">円換算</th><th>直近の有効期限</th></tr></thead>
-          <tbody>${sorted.map(({ p, rec }) => {
-            let badge = '';
-            if (rec.expiry) {
-              const d = daysUntil(rec.expiry);
-              if (d < 0) badge = '<span class="badge neutral">期限切れ</span>';
-              else if (d <= 30) badge = `<span class="badge critical">⚠ あと${d}日</span>`;
-              else if (d <= 90) badge = `<span class="badge warning">⚠ あと${d}日</span>`;
-            }
-            const unit = p.kind === 'mile' ? 'マイル' : 'pt';
-            return `<tr>
-              <td>${esc(p.name)}</td>
-              <td class="num">${num(rec.amount)} ${unit}</td>
-              <td class="num">${p.includeInTotal ? yen(rec.amount * (p.rate ?? 1)) : '<span class="muted">含めない</span>'}</td>
-              <td>${rec.expiry ? `${rec.expiry.replace(/-/g, '/')}${rec.expiryAmount ? `（${num(rec.expiryAmount)}${unit}）` : ''} ${badge}` : '<span class="muted">—</span>'}</td>
-            </tr>`;
-          }).join('')}</tbody>
-        </table>
+        <div class="pt-list">${sorted.map(({ p, rec }) => {
+          let badge = '';
+          if (rec.expiry) {
+            const d = daysUntil(rec.expiry);
+            if (d < 0) badge = '<span class="badge neutral">期限切れ</span>';
+            else if (d <= 30) badge = `<span class="badge critical">⚠ あと${d}日</span>`;
+            else if (d <= 90) badge = `<span class="badge warning">⚠ あと${d}日</span>`;
+          }
+          const unit = p.kind === 'mile' ? 'マイル' : 'pt';
+          return `<div class="pt-row">
+            <div class="pt-main"><b>${esc(p.name)}</b>
+              <small>${rec.expiry ? `期限 ${rec.expiry.replace(/-/g, '/')}${rec.expiryAmount ? `（${num(rec.expiryAmount)}${unit}）` : ''} ${badge}` : '期限の記録なし'}</small></div>
+            <div class="pt-val"><b>${num(rec.amount)} ${unit}</b><small>${p.includeInTotal ? yen(rec.amount * (p.rate ?? 1)) : '総資産に含めない'}</small></div>
+          </div>`;
+        }).join('')}</div>
       </div>`;
   }
 
@@ -664,17 +726,21 @@
     baseChartDefaults();
     let list = ms.filter((x) => x <= selected);
     if (state.trendRange === '12') list = list.slice(-12);
+    if (state.trendRange === '6') list = list.slice(-6);
     const values = list.map((x) => summary(x).net);
     const seriesName = state.view === 'fin' ? '金融資産' : '純資産';
-    const color = cssVar('--s1');
-    state.charts.trend = new Chart($('#chart-trend'), {
+    const color = cssVar('--accent');
+    const el = $('#chart-trend');
+    const grad = el.getContext('2d').createLinearGradient(0, 0, 0, 220);
+    grad.addColorStop(0, color + '33'); grad.addColorStop(1, color + '00');
+    state.charts.trend = new Chart(el, {
       type: 'line',
       data: {
         labels: list.map((x) => { const [y, mo] = x.split('-'); return `${y.slice(2)}/${Number(mo)}`; }),
         datasets: [{
           label: seriesName, data: values,
-          borderColor: color, backgroundColor: color, borderWidth: 2,
-          pointRadius: list.length > 24 ? 0 : 3, pointHoverRadius: 5,
+          borderColor: color, backgroundColor: grad, fill: 'start', borderWidth: 2.5,
+          pointRadius: (c) => (c.dataIndex === list.length - 1 ? 5 : 0), pointHoverRadius: 5,
           pointBackgroundColor: color, pointBorderColor: cssVar('--surface'), pointBorderWidth: 2,
           tension: 0, // 実際の値をそのまま線でつなぐ（はみ出し防止）
         }],
@@ -2243,42 +2309,38 @@
         <button class="btn small" data-edit-point="${p.id}">編集</button>
       </div>`).join('');
 
-    root.innerHTML = `
-      <div class="toolbar"><h1>設定</h1></div>
-      <div class="card">
-        <h2>口座 <button class="btn small primary" id="add-account">＋ 口座を追加</button></h2>
-        ${accRows || '<p class="muted">口座がまだありません。</p>'}
-        <p class="muted" style="margin-top:10px">使わなくなった口座は「非表示」にすると、過去のデータを残したまま入力画面から消せます。</p>
-      </div>
-      <div class="card">
-        <h2>ポイント・マイル <button class="btn small primary" id="add-point">＋ ポイントを追加</button></h2>
-        ${ptRows || '<p class="muted">ポイントがまだありません。</p>'}
-      </div>
-      <div class="card">
-        <h2>収支の科目 <button class="btn small primary" id="add-category">＋ 科目を追加</button></h2>
+    const SECTIONS = [
+      { id: 'accounts', group: '家計・資産', icon: '🏦', color: 'var(--s1)', label: '口座', sub: `${state.data.accounts.length}件`, body: `
+        <div class="sec-actions"><button class="btn primary" id="add-account">＋ 口座を追加</button></div>
+        <div class="card">${accRows || '<p class="muted">口座がまだありません。</p>'}</div>
+        <p class="muted">使わなくなった口座は「非表示」にすると、過去のデータを残したまま入力画面から消せます。</p>` },
+      { id: 'points', group: '家計・資産', icon: '🎁', color: 'var(--s4)', label: 'ポイント・マイル', sub: `${state.data.points.length}件`, body: `
+        <div class="sec-actions"><button class="btn primary" id="add-point">＋ ポイントを追加</button></div>
+        <div class="card">${ptRows || '<p class="muted">ポイントがまだありません。</p>'}</div>` },
+      { id: 'categories', group: '家計・資産', icon: '🗂', color: 'var(--s3)', label: '収支の科目', sub: `${state.data.categories.length}件`, body: `
+        <div class="sec-actions"><button class="btn primary" id="add-category">＋ 科目を追加</button></div>
         ${PL_SECTIONS.map((sec) => {
           const list = state.data.categories.filter((c) => c.section === sec.id);
-          return `<h3 class="sub-title">${sec.label}</h3>${list.map((c) => listRow('categories', c, `${c.budget != null ? '毎月の予算 ' + yen(c.budget) : '予算なし'}${c.link === 'biz' ? '・事業の利益を自動で入れる' : ''}`, 'data-edit-category')).join('') || '<p class="muted">なし</p>'}`;
-        }).join('')}
-      </div>
-      <div class="card">
-        <h2>毎月決まって出ていくもの <button class="btn small primary" id="add-recurring">＋ 追加</button></h2>
-        <p class="muted" style="margin-top:0">収支を入力するとき、ここの合計が科目ごとの「下書き」になります。</p>
-        ${state.data.recurring.map((r) => listRow('recurring', r, `${yen(r.amount)}・${Number(r.cycle) > 1 ? `${r.cycle}か月ごと` : '毎月'}・${esc(catById(r.categoryId) ? catById(r.categoryId).name : '科目なし')}`, 'data-edit-recurring')).join('') || '<p class="muted">まだありません。</p>'}
-      </div>
-      <div class="card">
-        <h2>事業：よく使う内容 <button class="btn small primary" id="add-preset">＋ 追加</button></h2>
-        <p class="muted" style="margin-top:0">経費を入力するとき、ここから選ぶと勘定科目と按分の割合が自動で入ります。</p>
-        ${state.data.bizPresets.map((p) => listRow('bizPresets', p, `${p.kind === 'income' ? '売上・' : ''}${esc(p.account)}・事業で使う割合 ${p.ratio}%`, 'data-edit-preset')).join('') || '<p class="muted">まだありません。</p>'}
-        <h3 class="sub-title">月謝の入金先</h3>
-        <form id="income-account-form" style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
-          <input type="text" name="v" value="${esc(setting('incomeAccountName', ''))}" placeholder="例：SBI新生銀行" style="max-width:260px">
-          <span class="muted">（個人の口座）</span>
-          <button class="btn small">保存</button>
-        </form>
-      </div>
-      <div class="card">
-        <h2>アカウント</h2>
+          return `<div class="card"><h2>${sec.label}</h2>${list.map((c) => listRow('categories', c, `${c.budget != null ? '毎月の予算 ' + yen(c.budget) : '予算なし'}${c.link === 'biz' ? '・事業の利益を自動で入れる' : ''}`, 'data-edit-category')).join('') || '<p class="muted">なし</p>'}</div>`;
+        }).join('')}` },
+      { id: 'recurring', group: '家計・資産', icon: '🔁', color: 'var(--s5)', label: '毎月決まって出ていくもの', sub: `${state.data.recurring.length}件`, body: `
+        <p class="muted" style="margin:0">収支を入力するとき、ここの合計が科目ごとの「下書き」になります。</p>
+        <div class="sec-actions"><button class="btn primary" id="add-recurring">＋ 追加</button></div>
+        <div class="card">${state.data.recurring.map((r) => listRow('recurring', r, `${yen(r.amount)}・${Number(r.cycle) > 1 ? `${r.cycle}か月ごと` : '毎月'}・${esc(catById(r.categoryId) ? catById(r.categoryId).name : '科目なし')}`, 'data-edit-recurring')).join('') || '<p class="muted">まだありません。</p>'}</div>` },
+      { id: 'presets', group: '事業', icon: '▤', color: 'var(--s2)', label: '事業：よく使う内容', sub: `${state.data.bizPresets.length}件`, body: `
+        <p class="muted" style="margin:0">経費を入力するとき、ここから選ぶと勘定科目と按分の割合が自動で入ります。</p>
+        <div class="sec-actions"><button class="btn primary" id="add-preset">＋ 追加</button></div>
+        <div class="card">${state.data.bizPresets.map((p) => listRow('bizPresets', p, `${p.kind === 'income' ? '売上・' : ''}${esc(p.account)}・事業で使う割合 ${p.ratio}%`, 'data-edit-preset')).join('') || '<p class="muted">まだありません。</p>'}</div>
+        <div class="card">
+          <h2>月謝の入金先</h2>
+          <form id="income-account-form" style="display:flex;gap:8px;flex-wrap:wrap;align-items:center">
+            <input type="text" name="v" value="${esc(setting('incomeAccountName', ''))}" placeholder="例：SBI新生銀行" style="max-width:260px">
+            <span class="muted">（個人の口座）</span>
+            <button class="btn small">保存</button>
+          </form>
+        </div>` },
+      { id: 'account', group: 'その他', icon: '👤', color: '#8e8e93', label: 'アカウント', sub: DEMO ? 'デモモード' : '暗証番号・ログアウト', body: `
+        <div class="card">
         ${DEMO
           ? `<p class="muted">デモモードで動いています。本番の設定（config.js）をすると、Google ログインとスプレッドシート保存に切り替わります。</p>
              <button class="btn danger" id="reset-demo">デモデータを最初の状態に戻す</button>`
@@ -2288,35 +2350,57 @@
                <button class="btn" id="logout">ログアウト</button>
              </div>
              <p class="muted" style="margin-top:10px">ログアウトすると、次回はアカウントの選択からやり直しになります。</p>`}
-      </div>
-    `;
+        </div>` },
+    ];
+    const sec = SECTIONS.find((x) => x.id === state.settingsSection);
+    if (sec) {
+      root.innerHTML = `
+        <a class="back-link" href="#settings">‹ 設定</a>
+        <h1 class="page-title">${sec.label}</h1>
+        ${sec.body}`;
+    } else {
+      const groups = [...new Set(SECTIONS.map((x) => x.group))];
+      root.innerHTML = `
+        <h1 class="page-title">設定</h1>
+        ${groups.map((g) => `
+          <div class="group-label">${g}</div>
+          <div class="ios-group">${SECTIONS.filter((x) => x.group === g).map((x) => `
+            <a class="ios-row" href="#settings/${x.id}">
+              <span class="ios-ic" style="background:${x.color}" aria-hidden="true">${x.icon}</span>
+              <span class="ios-label">${x.label}</span>
+              <span class="ios-sub">${esc(x.sub)}</span>
+              <span class="ios-chev" aria-hidden="true">›</span>
+            </a>`).join('')}</div>`).join('')}`;
+      return;
+    }
+    const on = (sel, fn, ev = 'click') => { const el = $(sel); if (el) el.addEventListener(ev, fn); };
 
-    $('#add-account').addEventListener('click', () => editAccount(null));
-    $('#add-point').addEventListener('click', () => editPoint(null));
+    on('#add-account', () => editAccount(null));
+    on('#add-point', () => editPoint(null));
     root.querySelectorAll('[data-edit-account]').forEach((b) => b.addEventListener('click', () => editAccount(state.data.accounts.find((a) => a.id === b.dataset.editAccount))));
     root.querySelectorAll('[data-edit-point]').forEach((b) => b.addEventListener('click', () => editPoint(state.data.points.find((p) => p.id === b.dataset.editPoint))));
     root.querySelectorAll('[data-move]').forEach((b) => b.addEventListener('click', () => move(...b.dataset.move.split(':'))));
-    $('#add-category').addEventListener('click', () => editCategory(null));
-    $('#add-recurring').addEventListener('click', () => editRecurring(null));
-    $('#add-preset').addEventListener('click', () => editPreset(null));
+    on('#add-category', () => editCategory(null));
+    on('#add-recurring', () => editRecurring(null));
+    on('#add-preset', () => editPreset(null));
     root.querySelectorAll('[data-edit-category]').forEach((b) => b.addEventListener('click', () => editCategory(catById(b.dataset.editCategory))));
     root.querySelectorAll('[data-edit-recurring]').forEach((b) => b.addEventListener('click', () => editRecurring(state.data.recurring.find((x) => x.id === b.dataset.editRecurring))));
     root.querySelectorAll('[data-edit-preset]').forEach((b) => b.addEventListener('click', () => editPreset(state.data.bizPresets.find((x) => x.id === b.dataset.editPreset))));
-    $('#income-account-form').addEventListener('submit', async (e) => {
+    on('#income-account-form', async (e) => {
       e.preventDefault();
       const ok = await run('saveSettings', { settings: [{ key: 'incomeAccountName', value: e.target.v.value }] }, '保存中…', '保存しました');
       if (ok) renderSettings();
-    });
+    }, 'submit');
     if (DEMO) {
-      $('#reset-demo').addEventListener('click', async () => {
+      on('#reset-demo', async () => {
         if (!confirm('デモデータを最初の状態に戻します。よろしいですか？')) return;
         Demo.reset();
         await run('getAll', {}, '読み込み中…', 'デモデータを戻しました');
         renderSettings();
       });
     } else {
-      $('#logout').addEventListener('click', logout);
-      $('#change-pin').addEventListener('click', changePin);
+      on('#logout', logout);
+      on('#change-pin', changePin);
     }
   }
 
@@ -2754,7 +2838,7 @@
     state.pinSession = null;
     state.data = emptyData();
     destroyCharts();
-    ['#view-home', '#view-input', '#view-pl', '#view-biz', '#view-settings'].forEach((id) => { $(id).innerHTML = ''; });
+    ['#view-home', '#view-input', '#view-pl', '#view-biz', '#view-tax', '#view-settings'].forEach((id) => { $(id).innerHTML = ''; });
     const dlg = $('#edit-dialog');
     if (dlg.open) dlg.close();
   }
@@ -2771,7 +2855,7 @@
 
   function showPin(mode, message) {
     lockData();
-    $('#tabs').hidden = true;
+    setNav(false);
     document.querySelectorAll('.view').forEach((v) => { v.hidden = v.id !== 'view-pin'; });
     const setup = mode === 'setup';
     const root = $('#view-pin');
@@ -2841,7 +2925,7 @@
 
   function enterApp() {
     lastActive = Date.now();
-    $('#tabs').hidden = false;
+    setNav(true);
     route();
   }
 
@@ -2862,9 +2946,9 @@
     enterApp();
   }
 
-  window.addEventListener('hashchange', () => { if (!$('#tabs').hidden) route(); });
-  window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => { if (!$('#tabs').hidden) route(); });
-  if (DEMO) $('#demo-banner').hidden = false;
+  window.addEventListener('hashchange', () => { if (state.inApp) route(); });
+  window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => { if (state.inApp) route(); });
+  if (DEMO) { $('#demo-banner').hidden = false; $('#drawer-sub').hidden = true; }
   else Auth.load();
   start();
 })();

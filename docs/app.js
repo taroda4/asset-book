@@ -2305,7 +2305,7 @@
 
   // ===== 設定 =====
   // ===== 契約（銀行・カード・サブスク・チャージのつながり） =====
-  const CONTRACT_TABS = [{ id: 'links', label: 'つながり' }, { id: 'cards', label: 'カード' }, { id: 'subs', label: 'サブスク' }, { id: 'banks', label: '口座' }];
+  const CONTRACT_TABS = [{ id: 'links', label: 'つながり' }, { id: 'cards', label: 'カード' }, { id: 'subs', label: '固定費<wbr>（サブスク）' }, { id: 'banks', label: '口座' }];
   const CARD_KINDS = { credit: { label: 'クレジットカード', icon: '💳' }, debit: { label: 'デビットカード', icon: '💳' }, prepaid: { label: 'プリペイドカード', icon: '👛' }, emoney: { label: '電子マネー・スマホ決済', icon: '📱' } };
   const cardKind = (c) => CARD_KINDS[c.kind] || CARD_KINDS.credit;
   const refreshView = () => (location.hash.startsWith('#contracts') ? renderContracts() : renderSettings());
@@ -2378,14 +2378,14 @@
     const fees = state.data.cards.filter((c) => c.active).reduce((t, c) => t + (c.annualFee || 0), 0);
     const body = { links: linksTab, cards: cardsTab, subs: subsTab, banks: banksTab }[tab]();
     root.innerHTML = `
-      <h1 class="page-title">契約</h1>
+      <h1 class="page-title">固定費</h1>
       ${state.data.gasOld ? '<div class="notice">⚠ この画面を使うには、GAS（Apps Script）のプログラムの更新が必要です。更新するまでは入力しても保存されません。</div>' : ''}
       <div class="mini-stats card">
-        <div><small>定期支払い（月平均）</small><b>${yen(perMonth(subs))}</b></div>
-        <div><small>定期支払い（年間）</small><b>${yen(perMonth(subs) * 12)}</b></div>
+        <div><small>固定費（月平均）</small><b>${yen(perMonth(subs))}</b></div>
+        <div><small>固定費（年間）</small><b>${yen(perMonth(subs) * 12)}</b></div>
         <div><small>カード年会費（年間）</small><b>${yen(fees)}</b></div>
       </div>
-      <nav class="ct-tabs" aria-label="契約の表示">${CONTRACT_TABS.map((t) => `<a href="#contracts/${t.id}" class="${t.id === tab ? 'on' : ''}" ${t.id === tab ? 'aria-current="page"' : ''}>${t.label}</a>`).join('')}</nav>
+      <nav class="ct-tabs" aria-label="固定費の表示">${CONTRACT_TABS.map((t) => `<a href="#contracts/${t.id}" class="${t.id === tab ? 'on' : ''}" ${t.id === tab ? 'aria-current="page"' : ''}>${t.label}</a>`).join('')}</nav>
       ${body}`;
     const byId = (list, id) => list.find((x) => x.id === id);
     const act = {
@@ -2434,9 +2434,9 @@
     const html = blocks
       + group('チャージして使うもの', charged.map(cardNode).join(''))
       + group('引き落とし銀行が未設定のカード', unset.map(cardNode).join(''), 'タップして銀行を選ぶと、上につながって表示されます。')
-      + group('支払い方法が未設定、または使っていないカードの定期支払い', noPay.map(subNode).join(''), 'タップしてカードか口座を選んでください。');
+      + group('支払い方法が未設定、または使っていないカードの固定費', noPay.map(subNode).join(''), 'タップしてカードか口座を選んでください。');
     return `${html || '<div class="card empty"><p>まだ登録がありません。「カード」から登録してください。</p></div>'}
-      <p class="muted">銀行 → カード → サブスク・チャージ先 の順に並んでいます。金額は登録した定期支払いの月平均で、普段の買い物、カードの年会費、プリペイドで払っている分は含みません。</p>`;
+      <p class="muted">銀行 → カード → 固定費（サブスク）・チャージ先 の順に並んでいます。金額は登録した固定費の月平均で、普段の買い物、カードの年会費、プリペイドで払っている分は含みません。</p>`;
   }
 
   function cardsTab() {
@@ -2472,7 +2472,7 @@
         <span class="muted">${[`${yen(r.amount)}・${cycleLabel(r)}`, nextPay(r), p ? esc(p.name) : '支払い方法が未設定', esc(r.email), esc(r.note)].filter(Boolean).join('<br>')}</span></div>
         <button type="button" class="btn small" data-act="sub/${r.id}">編集</button></div>`;
     }).join('');
-    return `<div class="sec-actions"><button class="btn primary" data-act="newsub">＋ サブスクを追加</button></div>
+    return `<div class="sec-actions"><button class="btn primary" data-act="newsub">＋ 固定費を追加</button></div>
       <div class="card">${rows || '<p class="muted">まだありません。</p>'}</div>
       <p class="muted">「設定」の「毎月決まって出ていくもの」と同じ一覧です。どちらで直しても両方に反映されます。</p>`;
   }
@@ -2527,7 +2527,7 @@
       if (ok) refreshView();
       return ok;
     }, async () => {
-      if (!confirm(`「${c.name}」と、このカードからのチャージの記録を削除します。\nこのカードで払っているサブスクは残り、支払い方法が未設定になります。\n\n削除してよろしいですか？`)) return false;
+      if (!confirm(`「${c.name}」と、このカードからのチャージの記録を削除します。\nこのカードで払っている固定費（サブスク）は残り、支払い方法が未設定になります。\n\n削除してよろしいですか？`)) return false;
       const ok = await run('deleteCard', { id: c.id }, '削除中…', '削除しました');
       if (ok) refreshView();
       return ok;

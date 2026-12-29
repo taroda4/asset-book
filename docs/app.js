@@ -407,20 +407,27 @@
   }
 
   // ===== ホーム =====
-  // 小さな推移グラフ（SVG）。色は CSS の変数で指定するので、ダークモードでも自動で切り替わる
-  function spark(values, color, opt = {}) {
-    const h = opt.h || 34, w = 200;
-    const vals = values.filter((v) => v != null);
-    if (vals.length < 2) return `<svg class="spark" viewBox="0 0 ${w} ${h}" aria-hidden="true"></svg>`;
-    const mn = Math.min(...vals), mx = Math.max(...vals), r = mx - mn || 1;
-    const pts = vals.map((v, i) => [(i * w) / (vals.length - 1), h - 4 - ((v - mn) / r) * (h - 10)]);
-    const d = pts.map((p, i) => (i ? 'L' : 'M') + p[0].toFixed(1) + ' ' + p[1].toFixed(1)).join(' ');
-    const last = pts[pts.length - 1];
-    return `<svg class="spark" viewBox="0 0 ${w} ${h}" preserveAspectRatio="none" aria-hidden="true">
-      ${opt.fill ? `<path d="${d} L${w} ${h} L0 ${h}Z" style="fill:${color};opacity:${opt.fillOpacity || 0.12}"/>` : ''}
-      <path d="${d}" style="fill:none;stroke:${color};stroke-width:2;stroke-linejoin:round" vector-effect="non-scaling-stroke"/>
-      <circle cx="${last[0]}" cy="${last[1]}" r="3.5" style="fill:${color}" vector-effect="non-scaling-stroke"/>
-    </svg>`;
+  // 目盛り用の金額（幅が狭いところでは「万」で表す。値の差が小さいときは小数も出す）
+  function axisYen(v, range) {
+    if (Math.abs(v) < 10000) return Math.round(v).toLocaleString('ja-JP') + '円';
+    if (Math.abs(v) >= 100000000) return manYen(v);
+    return (v / 10000).toLocaleString('ja-JP', { maximumFractionDigits: range < 50000 ? 1 : 0 }) + '万';
+  }
+  // 小さな推移グラフ。左に最高・最低の金額、下に最初と最後の月を出す。色は CSS の変数なのでダークモードでも切り替わる
+  function miniChart(labels, values, color, opt = {}) {
+    if (values.length < 2) return '<span class="mini-none">2か月分たまるとグラフが出ます</span>';
+    const mn = Math.min(...values), mx = Math.max(...values), range = mx - mn;
+    const y = (v) => (range ? 6 + ((mx - v) / range) * 88 : 50); // 上からの位置（%）
+    const pts = values.map((v, i) => `${((i * 100) / (values.length - 1)).toFixed(2)} ${y(v).toFixed(2)}`);
+    const line = 'M' + pts.join(' L'), ticks = range ? [mx, mn] : [mx];
+    const mid = opt.mid && labels.length > 4 ? labels[Math.floor((labels.length - 1) / 2)] : null;
+    return `<span class="mini ${opt.cls || ''}" aria-hidden="true">
+      <span class="mini-y">${ticks.map((v) => `<i style="top:${y(v)}%">${axisYen(v, range)}</i>`).join('')}<b>${ticks.map((v) => axisYen(v, range)).sort((a, b) => b.length - a.length)[0]}</b></span>
+      <span class="mini-plot">${ticks.map((v) => `<i class="mini-grid" style="top:${y(v)}%"></i>`).join('')}
+        <svg viewBox="0 0 100 100" preserveAspectRatio="none">${opt.fill ? `<path d="${line} L100 100 L0 100Z" style="fill:${color};opacity:0.14"/>` : ''}<path d="${line}" style="fill:none;stroke:${color};stroke-width:2;stroke-linejoin:round" vector-effect="non-scaling-stroke"/></svg>
+        <i class="mini-dot" style="top:${y(values[values.length - 1])}%;background:${color}"></i></span>
+      <span class="mini-x"><i>${labels[0]}</i>${mid ? `<i>${mid}</i>` : ''}<i>${labels[labels.length - 1]}</i></span>
+    </span>`;
   }
 
   function renderHome() {
@@ -442,7 +449,7 @@
     const pm = prevMonthOf(m);
     const prev = pm ? summary(pm) : null;
     const upTo = ms.filter((x) => x <= m);
-    const recent = upTo.slice(-12);
+    const recent = upTo.slice(-12), recentLabels = recent.map(shortMonth);
     const dCls = (d) => (d > 0 ? 'up' : d < 0 ? 'down' : 'flat');
     const arrow = (d) => (d > 0 ? '▲' : d < 0 ? '▼' : '±');
 
@@ -471,7 +478,7 @@
         <span class="tile-h"><span class="dot" style="background:var(${g.color})"></span>${g.label}<span class="chev" aria-hidden="true">›</span></span>
         <span class="tile-v">${yen(v)}</span>
         <span class="tile-d ${d == null ? 'flat' : dCls(d)}">${d == null ? '—' : `${arrow(d)} ${yen(Math.abs(d))}`}</span>
-        ${spark(recent.map((x) => summary(x).groups[g.id]), `var(${g.color})`)}
+        ${miniChart(recentLabels, recent.map((x) => summary(x).groups[g.id]), `var(${g.color})`)}
       </button>`;
     };
     const selGroup = GROUPS.find((g) => g.id === state.homeGroup && rows.includes(g));
@@ -493,7 +500,7 @@
         <div class="hero-big">${yen(cur.net)}</div>
         <span class="hero-pill">${netD == null ? '前の月のデータがありません' : `${arrow(netD)} ${yen(Math.abs(netD))}${netP != null ? `　${pct(netP)}` : ''}　<span class="soft">前月比</span>`}</span>
         ${cur.debt ? `<div class="hero-sub">資産 ${yen(cur.assets)} ／ ${state.view === 'fin' ? 'ローン' : '負債'} −${yen(cur.debt)}</div>` : ''}
-        ${spark(recent.map((x) => summary(x).net), '#ffffff', { h: 64, fill: true, fillOpacity: 0.16 })}
+        ${miniChart(recentLabels, recent.map((x) => summary(x).net), '#ffffff', { fill: true, mid: true, cls: 'on-hero' })}
       </section>
 
       <a class="cta" href="#input">
@@ -514,16 +521,18 @@
           <span class="tile-h">事業 ${year}年の利益<span class="chev" aria-hidden="true">›</span></span>
           ${hasBiz ? `<span class="tile-v ${T.profit < 0 ? 'down' : ''}">${yen(T.profit)}</span>
           <span class="tile-s">売上 ${yen(T.sales)} ／ 経費 ${yen(T.cost)}</span>
-          ${spark(bizCum, 'var(--accent)', { fill: true })}` : '<span class="tile-v flat">—</span><span class="tile-s">この年の記録はまだありません</span>'}
+          ${miniChart(bizCum.map((_, i) => `${i + 1}月`), bizCum, 'var(--accent)', { fill: true })}` : '<span class="tile-v flat">—</span><span class="tile-s">この年の記録はまだありません</span>'}
         </a>
       </div>
 
       <div class="sec-head"><h2>資産の内訳</h2><button type="button" class="link-btn" id="show-accounts">${state.homeGroup === 'all' ? '閉じる' : '口座ごとに見る'}</button></div>
+      <p class="muted" style="margin:-8px 2px 0">増減は前の月との差。グラフは縦が金額、横が年/月です。タップすると大きく見られます。</p>
       <div class="tile-grid groups">${rows.map(tile).join('')}
-        ${cur.debt ? `<div class="tile static"><span class="tile-h"><span class="dot" style="background:var(--axis)"></span>${state.view === 'fin' ? 'ローン' : '負債'}</span><span class="tile-v">−${yen(cur.debt)}</span><span class="tile-d ${prev ? dCls(prev.debt - cur.debt) : 'flat'}">${prev ? `${arrow(prev.debt - cur.debt)} ${yen(Math.abs(cur.debt - prev.debt))}` : '—'}</span>${spark(recent.map((x) => summary(x).debt), 'var(--axis)')}</div>` : ''}
+        ${cur.debt ? `<div class="tile static"><span class="tile-h"><span class="dot" style="background:var(--axis)"></span>${state.view === 'fin' ? 'ローン' : '負債'}</span><span class="tile-v">−${yen(cur.debt)}</span><span class="tile-d ${prev ? dCls(prev.debt - cur.debt) : 'flat'}">${prev ? `${arrow(prev.debt - cur.debt)} ${yen(Math.abs(cur.debt - prev.debt))}` : '—'}</span>${state.view === 'fin' ? miniChart(recentLabels, recent.map((x) => summary(x).debt), 'var(--text-2)') : ''}</div>` : ''}
       </div>
       ${selGroup || state.homeGroup === 'all' ? `<div class="card">
         <h2>${selGroup ? `<span><span class="swatch" style="background:var(${selGroup.color})"></span>${selGroup.label}の口座</span>` : '口座ごとの内訳'}<button type="button" class="icon-btn" id="close-group" aria-label="閉じる">✕</button></h2>
+        ${selGroup && recent.length > 1 ? `<div class="chart-box" style="height:200px;margin-bottom:12px"><canvas id="chart-group" role="img" aria-label="${selGroup.label}の推移グラフ"></canvas></div>` : ''}
         ${accountDetailTable(m, pm, selGroup ? selGroup.id : null)}
       </div>` : ''}
 
@@ -567,7 +576,7 @@
     $('#show-accounts').addEventListener('click', () => { state.homeGroup = state.homeGroup === 'all' ? null : 'all'; renderHome(); });
     const cg = $('#close-group'); if (cg) cg.addEventListener('click', () => { state.homeGroup = null; renderHome(); });
     drawTrend(ms, m);
-    drawMortgage(ms, m);
+    if (selGroup) drawGroup(recent, selGroup);
     drawSecurities(ms, m);
   }
 
@@ -582,53 +591,78 @@
     });
     return { value, cost, gain: value - cost, n };
   }
+  const man = (v) => (v / 10000).toLocaleString('ja-JP', { minimumFractionDigits: 1, maximumFractionDigits: 1 });
+  const signedMan = (v) => { const t = man(Math.abs(v)); return (t === '0.0' ? '±' : v > 0 ? '+' : '−') + t; };
+  const deltaCls = (g) => (g > 0 ? 'up' : g < 0 ? 'down' : 'flat');
+  // 前の月からの変化を「買い足し・売却」と「値動き」に分ける（両方の月に記録がある口座だけで比べる）
+  function secChange(m, pm) {
+    if (!pm) return null;
+    const has = (x, a) => balanceOf(x, a.id) != null && costOf(x, a.id) != null;
+    const now = state.data.accounts.filter((a) => SEC_TYPES.includes(a.type) && has(m, a));
+    const both = now.filter((a) => has(pm, a));
+    if (!both.length) return null;
+    const sum = (f, x) => both.reduce((t, a) => t + f(x, a.id), 0);
+    const total = sum(balanceOf, m) - sum(balanceOf, pm), bought = sum(costOf, m) - sum(costOf, pm);
+    return { total, bought, move: total - bought, skipped: now.length - both.length };
+  }
+  const secMonths = (ms, m) => ms.filter((x) => x <= m && secSummary(x).n).slice(-12);
   function securitiesCard(m) {
     const S = secSummary(m);
     if (!S.n) return '';
     const list = state.data.accounts.filter((a) => SEC_TYPES.includes(a.type) && balanceOf(m, a.id) != null && costOf(m, a.id) != null)
       .map((a) => ({ a, v: balanceOf(m, a.id), c: costOf(m, a.id) })).sort((x, y) => y.v - x.v);
-    const rate = (g, c) => (c ? ` <span class="muted">（${pct((g / c) * 100)}）</span>` : '');
-    const cls = (g) => (g > 0 ? 'up' : g < 0 ? 'down' : 'flat');
+    const unknown = state.data.accounts.filter((a) => SEC_TYPES.includes(a.type) && balanceOf(m, a.id) != null && costOf(m, a.id) == null).length;
+    const gainCell = (g, c) => `<span class="delta ${deltaCls(g)}">${signedMan(g)}</span>${c ? `<br><span class="muted">${pct((g / c) * 100)}</span>` : ''}`;
+    const pm = prevMonthOf(m), D = secChange(m, pm);
+    const hist = secMonths(months(), m);
     return `
       <div class="card">
-        <h2>証券の元手と評価額</h2>
-        <p class="muted" style="margin:-6px 0 10px">${monthLabel(m)}末・取得額がわかる ${S.n} 口座</p>
-        <div class="grid-2">
-          <div>
-            <div class="mini-stats">
-              <div><small>元手（取得額）</small><b>${yen(S.cost)}</b></div>
-              <div><small>評価額</small><b>${yen(S.value)}</b></div>
-              <div><small>含み益</small><b class="delta ${cls(S.gain)}">${signedYen(S.gain)}</b></div>
-            </div>
-            <p class="muted" style="margin:6px 0 0">元手に対して ${S.cost ? pct((S.gain / S.cost) * 100) : '—'}</p>
-          </div>
-          <div>
-            <div class="chart-box" style="height:180px"><canvas id="chart-sec" role="img" aria-label="元手と評価額の推移グラフ"></canvas></div>
-            <div class="legend"><span><span class="swatch" style="background:var(--s2)"></span>評価額</span><span><span class="swatch" style="background:var(--axis)"></span>元手（取得額）</span></div>
-          </div>
-        </div>
-        <details style="margin-top:12px">
-          <summary>銘柄ごとの含み益を見る</summary>
-          <div class="table-scroll"><table style="margin-top:8px">
-            <thead><tr><th>口座・銘柄</th><th class="num">元手</th><th class="num">評価額</th><th class="num">含み益</th></tr></thead>
-            <tbody>${list.map(({ a, v, c }) => `<tr><td>${esc(a.name)}</td><td class="num">${yen(c)}</td><td class="num">${yen(v)}</td><td class="num"><span class="delta ${cls(v - c)}">${signedYen(v - c)}</span>${rate(v - c, c)}</td></tr>`).join('')}</tbody>
-          </table></div>
-        </details>
+        <h2>証券・NISA・iDeCoの損益 <span class="muted">${monthLabel(m)}末</span></h2>
+        <p style="margin:0 0 12px">買った金額 <b>${yen(S.cost)}</b> が、今は <b>${yen(S.value)}</b> です。<br>${S.gain === 0 ? '増減はありません。' : `<span class="delta ${deltaCls(S.gain)}">${yen(Math.abs(S.gain))}${S.cost ? `（${pct((S.gain / S.cost) * 100)}）` : ''} ${S.gain > 0 ? '増えています' : '減っています'}</span>（まだ売っていない分の損益）。`}</p>
+        ${D ? `<div class="prev-box" style="margin-bottom:12px">${monthLabel(pm)}末からの変化：<b>${signedYen(D.total)}</b><br>
+          <span class="muted">買い足し・売却：${signedYen(D.bought)}<br>値動き：${signedYen(D.move)}${D.skipped ? `（前の月に記録がない ${D.skipped} 件は含みません）` : ''}</span></div>` : ''}
+        <h3>口座・銘柄ごと（単位：万円）</h3>
+        <table class="sec-table">
+          <thead><tr><th>口座・銘柄</th><th class="num">買った金額</th><th class="num">今の価値</th><th class="num">損益</th></tr></thead>
+          <tbody>${list.map(({ a, v, c }) => `<tr><td>${esc(a.name)}</td><td class="num">${man(c)}</td><td class="num">${man(v)}</td><td class="num">${gainCell(v - c, c)}</td></tr>`).join('')}</tbody>
+          <tfoot><tr><td>合計</td><td class="num">${man(S.cost)}</td><td class="num">${man(S.value)}</td><td class="num">${gainCell(S.gain, S.cost)}</td></tr></tfoot>
+        </table>
+        ${unknown ? `<p class="muted" style="margin:8px 0 0">買った金額（取得額）が未入力の ${unknown} 件は含みません。</p>` : ''}
+        ${hist.length > 1 ? `<h3>月ごとの損益（万円）</h3>
+        <div class="chart-box" style="height:180px"><canvas id="chart-sec" role="img" aria-label="証券の月ごとの損益のグラフ"></canvas></div>
+        <details style="margin-top:12px"><summary>月ごとの数字を表で見る</summary>
+          <table class="sec-table" style="margin-top:8px">
+            <thead><tr><th>月末（万円）</th><th class="num">買った金額</th><th class="num">今の価値</th><th class="num">損益</th></tr></thead>
+            <tbody>${hist.slice().reverse().map((x) => { const t = secSummary(x); return `<tr><td>${monthLabel(x)}</td><td class="num">${man(t.cost)}</td><td class="num">${man(t.value)}</td><td class="num">${gainCell(t.gain, t.cost)}</td></tr>`; }).join('')}</tbody>
+          </table></details>` : ''}
       </div>`;
   }
   function drawSecurities(ms, selected) {
     const el = $('#chart-sec');
     if (!el) return;
-    const list = ms.filter((x) => x <= selected && secSummary(x).n).slice(-24);
-    const sums = list.map(secSummary);
-    const line = (label, data, color, dash) => ({ label, data, borderColor: color, backgroundColor: color, borderWidth: 2, borderDash: dash || [], pointRadius: 3, pointHoverRadius: 5, pointBorderColor: cssVar('--surface'), pointBorderWidth: 2, tension: 0 });
+    const list = secMonths(ms, selected), sums = list.map(secSummary);
     state.charts.sec = new Chart(el, {
-      type: 'line',
-      data: { labels: list.map(shortMonth), datasets: [line('評価額', sums.map((t) => t.value), cssVar('--s2')), line('元手', sums.map((t) => t.cost), cssVar('--axis'), [5, 4])] },
+      type: 'bar',
+      data: { labels: list.map(shortMonth), datasets: [{ label: '損益', data: sums.map((t) => t.gain), backgroundColor: sums.map((t) => cssVar(t.gain < 0 ? '--down' : '--up')), borderRadius: 4, maxBarThickness: 24 }] },
       options: {
         responsive: true, maintainAspectRatio: false, interaction: { mode: 'index', intersect: false },
-        plugins: { legend: { display: false }, tooltip: { callbacks: { title: (i) => monthLabel(list[i[0].dataIndex]) + '末', label: (c) => ` ${c.dataset.label}: ${yen(c.parsed.y)}` } } },
-        scales: { x: { grid: { display: false }, border: { color: cssVar('--axis') } }, y: { grid: { color: cssVar('--grid') }, border: { display: false }, ticks: { callback: (v) => manYen(v) } } },
+        plugins: { legend: { display: false }, tooltip: { callbacks: { title: (i) => monthLabel(list[i[0].dataIndex]) + '末', label: (c) => { const t = sums[c.dataIndex]; return [` 損益: ${signedYen(t.gain)}`, ` 買った金額: ${yen(t.cost)}`, ` 今の価値: ${yen(t.value)}`]; } } } },
+        scales: { x: { grid: { display: false }, border: { color: cssVar('--axis') } }, y: { beginAtZero: true, grid: { color: cssVar('--grid') }, border: { display: false }, ticks: { maxTicksLimit: 5, callback: (v) => manYen(v) } } },
+      },
+    });
+  }
+  // 「資産の内訳」でタップした種類の推移
+  function drawGroup(list, g) {
+    const el = $('#chart-group');
+    if (!el) return;
+    const color = cssVar(g.color);
+    state.charts.group = new Chart(el, {
+      type: 'line',
+      data: { labels: list.map(shortMonth), datasets: [{ label: g.label, data: list.map((x) => summary(x).groups[g.id]), borderColor: color, backgroundColor: color, borderWidth: 2, pointRadius: 4, pointHoverRadius: 6, pointBorderColor: cssVar('--surface'), pointBorderWidth: 2, tension: 0 }] },
+      options: {
+        responsive: true, maintainAspectRatio: false, interaction: { mode: 'index', intersect: false },
+        plugins: { legend: { display: false }, tooltip: { callbacks: { title: (i) => monthLabel(list[i[0].dataIndex]) + '末', label: (c) => ` ${g.label}: ${yen(c.parsed.y)}` } } },
+        scales: { x: { grid: { display: false }, border: { color: cssVar('--axis') } }, y: { grid: { color: cssVar('--grid') }, border: { display: false }, ticks: { maxTicksLimit: 5, callback: (v, i, t) => axisYen(v, t.length > 1 ? Math.abs(t[t.length - 1].value - t[0].value) : 0) } } },
       },
     });
   }
@@ -651,7 +685,6 @@
     return `
       <div class="card">
         <h2>不動産・住宅ローン <span class="muted">${monthLabel(m)}末</span></h2>
-        <div class="grid-2">
           <table>
             <thead><tr><th>項目</th><th class="num">金額</th><th class="num">前月比</th></tr></thead>
             <tbody>
@@ -660,11 +693,6 @@
             </tbody>
             <tfoot><tr><td>差額（持ち分）</td><td class="num">${yen(cur.estate - cur.mortgage)}</td><td class="num">${d(cur.estate - cur.mortgage, prev ? prev.estate - prev.mortgage : null)}</td></tr></tfoot>
           </table>
-          <div>
-            <div class="muted" style="margin-bottom:4px">住宅ローン残高の推移</div>
-            <div class="chart-box" style="height:180px"><canvas id="chart-mortgage" aria-label="住宅ローン残高の推移グラフ" role="img"></canvas></div>
-          </div>
-        </div>
       </div>`;
   }
 
@@ -766,29 +794,6 @@
           legend: { display: false },
           tooltip: { callbacks: { title: (items) => monthLabel(list[items[0].dataIndex]) + '末', label: (ctx) => ' ' + yen(ctx.parsed.y) } },
         },
-        scales: {
-          x: { grid: { display: false }, border: { color: cssVar('--axis') } },
-          y: { grid: { color: cssVar('--grid') }, border: { display: false }, ticks: { callback: (v) => manYen(v) } },
-        },
-      },
-    });
-  }
-  function drawMortgage(ms, selected) {
-    const el = $('#chart-mortgage');
-    if (!el) return;
-    const list = ms.filter((x) => x <= selected).slice(-24);
-    const values = list.map((x) => summary(x, 'all').mortgage);
-    const color = cssVar('--s7');
-    state.charts.mortgage = new Chart(el, {
-      type: 'line',
-      data: {
-        labels: list.map((x) => { const [y, mo] = x.split('-'); return `${y.slice(2)}/${Number(mo)}`; }),
-        datasets: [{ label: '住宅ローン残高', data: values, borderColor: color, backgroundColor: color, borderWidth: 2, pointRadius: 3, pointHoverRadius: 5, pointBorderColor: cssVar('--surface'), pointBorderWidth: 2, tension: 0 }],
-      },
-      options: {
-        responsive: true, maintainAspectRatio: false,
-        interaction: { mode: 'index', intersect: false },
-        plugins: { legend: { display: false }, tooltip: { callbacks: { title: (items) => monthLabel(list[items[0].dataIndex]) + '末', label: (ctx) => ' ' + yen(ctx.parsed.y) } } },
         scales: {
           x: { grid: { display: false }, border: { color: cssVar('--axis') } },
           y: { grid: { color: cssVar('--grid') }, border: { display: false }, ticks: { callback: (v) => manYen(v) } },

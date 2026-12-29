@@ -362,8 +362,6 @@ details summary { cursor: pointer; font-weight: 600; font-size: 14px; }
 .hero-pill { display: inline-flex; gap: 6px; align-items: center; padding: 4px 12px; border-radius: 999px; background: rgba(255, 255, 255, 0.2); font-size: 13px; font-weight: 700; font-variant-numeric: tabular-nums; }
 .hero-pill .soft { opacity: 0.8; font-weight: 600; }
 .hero-sub { margin-top: 8px; font-size: 12px; opacity: 0.85; }
-.hero-card .spark { height: 64px; margin-top: 10px; }
-.spark { display: block; width: 100%; height: 34px; }
 .cta { display: flex; align-items: center; gap: 12px; padding: 14px 16px; border-radius: 18px; background: var(--surface); box-shadow: var(--shadow); text-decoration: none; color: var(--text); }
 .cta-ic { width: 42px; height: 42px; border-radius: 12px; background: var(--accent-soft); color: var(--accent); display: grid; place-items: center; font-size: 19px; flex: none; }
 .cta-txt b { display: block; font-size: 15px; }
@@ -380,7 +378,6 @@ details summary { cursor: pointer; font-weight: 600; font-size: 14px; }
 .tile-v { font-size: clamp(17px, 5vw, 22px); font-weight: 800; margin: 8px 0 2px; font-variant-numeric: tabular-nums; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .tile-d { font-size: 12px; font-weight: 700; font-variant-numeric: tabular-nums; }
 .tile-s { font-size: 12px; color: var(--text-2); font-weight: 600; }
-.tile .spark { margin-top: 8px; }
 .tile-v.up, .tile-d.up { color: var(--up); }
 .tile-v.down, .tile-d.down { color: var(--down); }
 .tile-v.flat, .tile-d.flat { color: var(--text-2); }
@@ -440,3 +437,23 @@ details summary { cursor: pointer; font-weight: 600; font-size: 14px; }
 .ct-acc { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-variant-numeric: tabular-nums; margin-top: 4px; }
 #view-contracts td a { color: var(--accent); }
 @media (max-width: 520px) { .ct-tabs a { font-size: 13px; } }
+
+/* 目盛りつきの小さな推移グラフ */
+.mini { display: grid; grid-template-columns: auto minmax(0, 1fr); column-gap: 6px; margin-top: 10px; font-size: 10px; line-height: 1; color: var(--text-2); font-variant-numeric: tabular-nums; }
+.mini i, .mini b { font-style: normal; font-weight: 500; }
+.mini-y { position: relative; }
+.mini-y i { position: absolute; right: 0; transform: translateY(-50%); white-space: nowrap; }
+.mini-y b { visibility: hidden; white-space: nowrap; }
+.mini-plot { position: relative; height: 44px; margin-right: 4px; }
+.mini-plot svg { position: absolute; inset: 0; width: 100%; height: 100%; overflow: visible; }
+.mini-grid { position: absolute; left: 0; right: 0; border-top: 1px solid var(--grid); }
+.mini-dot { position: absolute; right: -4px; width: 8px; height: 8px; margin-top: -4px; border-radius: 50%; }
+.mini-x { grid-column: 2; display: flex; justify-content: space-between; margin-top: 6px; }
+.mini-none { margin-top: 10px; font-size: 11px; color: var(--text-2); }
+.mini.on-hero { color: rgba(255, 255, 255, 0.9); font-size: 11px; margin-top: 14px; }
+.mini.on-hero .mini-plot { height: 72px; }
+.mini.on-hero .mini-grid { border-color: rgba(255, 255, 255, 0.28); }
+.hero-card .mini-none { display: block; color: #fff; }
+.sec-table td:first-child { overflow-wrap: anywhere; }
+.sec-table th { white-space: nowrap; }
+@media (max-width: 520px) { .sec-table { font-size: 13px; } .sec-table th { font-size: 11px; } }
